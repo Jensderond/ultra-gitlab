@@ -70,6 +70,15 @@ pub async fn get_claim(
     .await
 }
 
+/// Whether any MR is claimed for auto-merge. A cheap local check so the
+/// fast auto-merge ticker only touches the network while a claim exists.
+pub async fn has_active_claims(pool: &DbPool) -> Result<bool, sqlx::Error> {
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM auto_merge_claims")
+        .fetch_one(pool)
+        .await?;
+    Ok(count.0 > 0)
+}
+
 /// List all active claims joined with the parent MR row.
 pub async fn list_active_claims_with_mr(
     pool: &DbPool,
@@ -105,4 +114,43 @@ pub async fn record_attempt(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use tempfile::tempdir;
+
+    async fn test_pool() -> (tempfile::TempDir, DbPool) {
+        let dir = tempdir().unwrap();
+        let pool = db::initialize(&dir.path().join("t.db")).await.unwrap();
+        sqlx::query(
+            "INSERT INTO gitlab_instances (id, url, name, created_at) VALUES (1, 'https://gitlab.com', 'GitLab', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO merge_requests \
+             (id, instance_id, iid, project_id, title, author_username, source_branch, target_branch, state, web_url, created_at, updated_at, cached_at) \
+             VALUES (1, 1, 1, 1, 'Test MR', 'user', 'feature', 'main', 'opened', 'https://gitlab.com/mr/1', 0, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        (dir, pool)
+    }
+
+    #[tokio::test]
+    async fn has_active_claims_follows_claim_lifecycle() {
+        let (_dir, pool) = test_pool().await;
+        assert!(!has_active_claims(&pool).await.unwrap());
+
+        upsert_claim(&pool, 1, 100).await.unwrap();
+        assert!(has_active_claims(&pool).await.unwrap());
+
+        delete_claim(&pool, 1).await.unwrap();
+        assert!(!has_active_claims(&pool).await.unwrap());
+    }
 }

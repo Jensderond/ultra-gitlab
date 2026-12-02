@@ -70,6 +70,14 @@ const FAILED_SYNC_RETRY_SECS: u64 = 120;
 /// Force syncs (used after config changes) bypass this.
 pub const MANUAL_SYNC_COOLDOWN_SECS: u64 = 30;
 
+/// How often MRs marked "merge when ready" are checked, focused or not and
+/// at any hour: the user asked for this merge, so it should land soon after
+/// the last approval or green pipeline. Runs separately from the full sync
+/// and is light: per claimed MR, one MR detail and one approvals request
+/// (plus a rebase or merge when due). Nothing hits the network without a
+/// claim.
+const AUTO_MERGE_CHECK_SECS: u64 = 30;
+
 /// Default interval for refreshing the issue cache (30 minutes).
 /// Issues change less often than MRs, so we don't need to hit the API
 /// every MR sync tick.
@@ -666,6 +674,11 @@ impl SyncEngine {
             // COUNT(*) and only hits the network while a claim exists.
             let mut auto_run_interval = sync_ticker(Duration::from_secs(30));
 
+            // Fast lane for "merge when ready" claims, separate from the
+            // full sync (see AUTO_MERGE_CHECK_SECS).
+            let mut auto_merge_interval =
+                sync_ticker(Duration::from_secs(AUTO_MERGE_CHECK_SECS));
+
             loop {
                 tokio::select! {
                     _ = check.tick() => {
@@ -688,6 +701,11 @@ impl SyncEngine {
                             eprintln!("[sync] Periodic sync error: {}", e);
                         }
                         clock.record(&result);
+                    }
+                    _ = auto_merge_interval.tick() => {
+                        if let Ok(true) = auto_merge::has_active_claims(&engine.pool).await {
+                            engine.process_auto_merge_claims().await;
+                        }
                     }
                     _ = auto_run_interval.tick() => {
                         if let Ok(true) = crate::db::auto_run::has_active_claims(&engine.pool).await {
@@ -879,9 +897,8 @@ impl SyncEngine {
         // Check pinned pipeline statuses and emit notifications on transitions
         self.check_pinned_pipeline_statuses().await;
 
-        // Process any auto-merge claims the user has set on their own MRs.
-        // Runs after MR sync so we have the freshest data to check against.
-        self.process_auto_merge_claims().await;
+        // Auto-merge claims are not processed here: they have their own,
+        // faster lane in the sync loop (AUTO_MERGE_CHECK_SECS).
 
         // Process auto-run (manual job) claims.
         self.process_auto_run_claims().await;
@@ -3283,24 +3300,13 @@ impl SyncEngine {
             }
         };
 
-        eprintln!(
-            "[auto-merge] Processor running — {} active claim(s)",
-            claims.len()
-        );
-
         if claims.is_empty() {
             return;
         }
-
-        let _ = self
-            .log_sync_operation(
-                "auto_merge",
-                "info",
-                None,
-                Some(format!("Processing {} auto-merge claim(s)", claims.len())),
-                None,
-            )
-            .await;
+        // No sync-log entry per run: this runs every AUTO_MERGE_CHECK_SECS
+        // and the log keeps only MAX_LOG_ENTRIES. Per-claim entries are
+        // written when something changes.
+        eprintln!("[auto-merge] Checking {} claim(s)", claims.len());
 
         // Build one GitLab client per instance and reuse across claims.
         let instances = match self.get_gitlab_instances().await {
@@ -3395,25 +3401,32 @@ impl SyncEngine {
         claim: &auto_merge::AutoMergeClaimWithMr,
         client: &GitLabClient,
     ) {
-        // Fetch the freshest detailed_merge_status from GitLab.
-        let status = match client.get_merge_request(claim.project_id, claim.iid).await {
-            Ok(gl) => gl
-                .detailed_merge_status
-                .unwrap_or_else(|| "unknown".into()),
+        // Fetch the freshest merge status and approvals from GitLab. This is
+        // the whole network cost of a check that finds nothing to do.
+        let (mr_result, approvals_result) = tokio::join!(
+            client.get_merge_request(claim.project_id, claim.iid),
+            client.get_mr_approvals(claim.project_id, claim.iid),
+        );
+        let gl = match mr_result {
+            Ok(gl) => gl,
             Err(e) => {
                 let msg = e.to_string();
                 let _ = auto_merge::record_attempt(
-                    &self.pool, claim.mr_id, now(), None, Some(&msg),
+                    &self.pool, claim.mr_id, now(), claim.last_status.as_deref(), Some(&msg),
                 ).await;
-                let _ = self
-                    .log_sync_operation(
-                        "auto_merge",
-                        "error",
-                        Some(claim.mr_id),
-                        Some(format!("!{}: status check failed — {}", claim.iid, msg)),
-                        None,
-                    )
-                    .await;
+                // Checks repeat every AUTO_MERGE_CHECK_SECS: log an error
+                // once, not on every retry while offline.
+                if claim.last_error.as_deref() != Some(msg.as_str()) {
+                    let _ = self
+                        .log_sync_operation(
+                            "auto_merge",
+                            "error",
+                            Some(claim.mr_id),
+                            Some(format!("!{}: status check failed — {}", claim.iid, msg)),
+                            None,
+                        )
+                        .await;
+                }
                 log::warn!(
                     "[auto-merge] check_merge_status failed for !{}: {}",
                     claim.iid, msg
@@ -3430,6 +3443,53 @@ impl SyncEngine {
                 return;
             }
         };
+
+        // Keep the local row current between full syncs, so the UI shows
+        // new approvals and pipeline results as soon as they're seen here.
+        if let Err(e) = self
+            .refresh_claimed_mr(claim, &gl, approvals_result.ok().as_ref())
+            .await
+        {
+            log::warn!("[auto-merge] Failed to refresh local state for !{}: {}", claim.iid, e);
+        }
+
+        // Merged or closed elsewhere (in GitLab, or by GitLab's own auto-merge):
+        // nothing left to do.
+        if gl.state != "opened" {
+            if let Err(e) = auto_merge::delete_claim(&self.pool, claim.mr_id).await {
+                log::warn!(
+                    "[auto-merge] Failed to drop claim for !{} (state={}): {}",
+                    claim.iid, gl.state, e
+                );
+            }
+            let _ = self
+                .log_sync_operation(
+                    "auto_merge",
+                    "info",
+                    Some(claim.mr_id),
+                    Some(format!(
+                        "!{} {} — auto-merge claim removed (no longer open)",
+                        claim.iid, gl.state
+                    )),
+                    None,
+                )
+                .await;
+            self.emit_event(
+                AUTO_MERGE_UPDATED_EVENT,
+                &AutoMergeUpdatedPayload {
+                    mr_id: claim.mr_id,
+                    removed: true,
+                    last_status: claim.last_status.clone(),
+                    last_error: None,
+                },
+            );
+            return;
+        }
+
+        let status = gl
+            .detailed_merge_status
+            .clone()
+            .unwrap_or_else(|| "unknown".into());
 
         // Record the observed status before deciding what to do — useful even
         // when we then drop the claim, so the UI can show why.
@@ -3541,6 +3601,12 @@ impl SyncEngine {
                     }
                 }
             }
+            // A rebase started by an earlier check can still be running when
+            // the next one comes round; GitLab reports need_rebase until it's
+            // done. Wait for it rather than starting another.
+            "need_rebase" if gl.rebase_in_progress == Some(true) => {
+                eprintln!("[auto-merge] !{} rebase in progress — waiting", claim.iid);
+            }
             "need_rebase" => {
                 self.trigger_rebase_for_claim(claim, client, &status, "need_rebase reported")
                     .await;
@@ -3583,7 +3649,14 @@ impl SyncEngine {
                 );
             }
             other => {
-                // Waiting state — just update the recorded status and try again next tick.
+                // Waiting state — just update the recorded status and try
+                // again next tick. Log and notify the UI only when the status
+                // changes, not on every AUTO_MERGE_CHECK_SECS tick.
+                let changed = claim.last_status.as_deref() != Some(other)
+                    || claim.last_error.is_some();
+                if !changed {
+                    return;
+                }
                 eprintln!(
                     "[auto-merge] !{} status={} — waiting (no merge or rebase needed yet)",
                     claim.iid, other
@@ -3611,6 +3684,74 @@ impl SyncEngine {
                 );
             }
         }
+    }
+
+    /// Write what an auto-merge check fetched (state, head pipeline,
+    /// approvals, reviewers) to the local MR row, and emit `mr-updated` when
+    /// any of it changed. Approvals are skipped when their request failed.
+    async fn refresh_claimed_mr(
+        &self,
+        claim: &auto_merge::AutoMergeClaimWithMr,
+        gl: &GitLabMergeRequest,
+        approvals: Option<&crate::services::gitlab_client::MergeRequestApprovals>,
+    ) -> Result<(), sqlx::Error> {
+        type Snapshot = (String, Option<String>, Option<String>, Option<i64>, Option<i64>);
+        let before: Option<Snapshot> = sqlx::query_as(
+            "SELECT state, head_pipeline_status, approval_status, approvals_count, approvals_required \
+             FROM merge_requests WHERE id = ?",
+        )
+        .bind(claim.mr_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(before) = before else { return Ok(()) };
+
+        let pipeline = gl.head_pipeline.as_ref().map(|p| p.status.clone()).or(before.1.clone());
+        let (approval_status, approvals_count, approvals_required) = match approvals {
+            Some(a) => (
+                Some(if a.approved { "approved" } else { "pending" }.to_string()),
+                Some(a.approvals_required - a.approvals_left),
+                Some(a.approvals_required),
+            ),
+            None => (before.2.clone(), before.3, before.4),
+        };
+        let after: Snapshot = (
+            gl.state.clone(),
+            pipeline,
+            approval_status,
+            approvals_count,
+            approvals_required,
+        );
+
+        if let Some(a) = approvals {
+            // Cheap, and keeps "who approved" in step with the count.
+            self.upsert_reviewers(claim.mr_id, gl, a).await;
+        }
+        if after == before {
+            return Ok(());
+        }
+
+        let state_changed_at = (after.0 != before.0).then(now);
+        let merged_at = gl.merged_at.as_deref().map(parse_iso_timestamp);
+        sqlx::query(
+            "UPDATE merge_requests SET state = ?, head_pipeline_status = ?, approval_status = ?, \
+                approvals_count = ?, approvals_required = ?, \
+                merged_at = COALESCE(?, merged_at), \
+                state_changed_at = COALESCE(?, state_changed_at) \
+             WHERE id = ?",
+        )
+        .bind(&after.0)
+        .bind(&after.1)
+        .bind(&after.2)
+        .bind(after.3)
+        .bind(after.4)
+        .bind(merged_at)
+        .bind(state_changed_at)
+        .bind(claim.mr_id)
+        .execute(&self.pool)
+        .await?;
+
+        self.emit_mr_updated(claim.mr_id, claim.instance_id, claim.iid, MrUpdateType::Updated);
+        Ok(())
     }
 
     /// Trigger a rebase for an auto-merge claim and log/emit appropriately.
@@ -3683,7 +3824,7 @@ impl SyncEngine {
                     "success",
                     Some(claim.mr_id),
                     Some(format!(
-                        "!{}: rebase triggered — will re-check next sync",
+                        "!{}: rebase triggered — will re-check shortly",
                         claim.iid
                     )),
                     None,
