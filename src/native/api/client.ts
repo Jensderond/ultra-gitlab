@@ -36,7 +36,6 @@ import type {
   Settings,
   SettingsUpdate,
   SetupInstanceResponse,
-  SyncConfig,
   SyncStatusResponse,
   SyncStatusWire,
   TokenInfo,
@@ -259,9 +258,6 @@ export const api = {
     await invoke<void>('update_settings', { settings });
     return settings;
   },
-  /** Also reschedules the running sync engine (plain `updateSettings` doesn't). */
-  updateSyncSettings: (syncConfig: SyncConfig) =>
-    invoke<void>('update_sync_settings', { syncConfig }),
   notificationSettings: () => invoke<NotificationSettings>('get_notification_settings'),
   updateNotificationSettings: (settings: NotificationSettings) =>
     invoke<void>('update_notification_settings', { settings }),

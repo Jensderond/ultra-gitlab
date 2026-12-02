@@ -53,5 +53,4 @@ export const queryKeys = {
     ["pipelineHistory", instanceId, projectId] as const,
   jobTrace: (instanceId: string, projectId: number, jobId: number) =>
     ["jobTrace", instanceId, projectId, jobId] as const,
-  syncSettings: () => ["syncSettings"] as const,
 };

@@ -350,10 +350,6 @@ export async function mockTauriIPC(
       get_sync_status: () => data.syncStatus,
       retry_failed_actions: () => undefined,
       discard_failed_action: () => undefined,
-      get_sync_config: () => ({ intervalMinutes: 5 }),
-      update_sync_config: () => undefined,
-      get_sync_settings: () => ({ syncAuthored: true, syncReviewing: true }),
-      update_sync_settings: () => undefined,
 
       // -- Settings --
       get_settings: () => data.settings,

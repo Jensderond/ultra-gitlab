@@ -1,23 +1,22 @@
 //! Settings commands for application configuration.
 //!
-//! These commands provide access to sync and other application settings.
+//! These commands provide access to application settings.
 //! Settings are persisted using the tauri-plugin-store.
 
 use crate::error::AppError;
-use crate::services::sync_engine::{SyncConfig, SyncHandle};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use tauri::AppHandle;
-use tauri::State;
 use tauri_plugin_store::StoreExt;
 use tokio::sync::RwLock;
 
 /// Store filename for settings.
 const SETTINGS_STORE: &str = "settings.json";
 
-/// Key for sync config in the store.
-const SYNC_CONFIG_KEY: &str = "sync_config";
+/// Key of the removed sync settings (interval picker). Older builds saved it;
+/// `save_settings` deletes it so it doesn't linger in settings.json.
+const LEGACY_SYNC_CONFIG_KEY: &str = "sync_config";
 
 /// Key for collapse patterns in the store.
 const COLLAPSE_PATTERNS_KEY: &str = "collapse_patterns";
@@ -100,8 +99,6 @@ pub struct CustomThemeColors {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
-    /// Sync configuration.
-    pub sync: SyncConfig,
     /// Glob patterns for collapsing generated files in the file tree.
     pub collapse_patterns: Vec<String>,
     /// Active theme ID (e.g., "kanagawa-wave", "kanagawa-light", "loved", "custom").
@@ -131,7 +128,6 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            sync: SyncConfig::default(),
             collapse_patterns: default_collapse_patterns(),
             theme: DEFAULT_THEME.to_string(),
             ui_font: DEFAULT_UI_FONT.to_string(),
@@ -161,14 +157,6 @@ pub(crate) async fn load_settings(app: &AppHandle) -> Result<AppSettings, AppErr
     let store = app
         .store(SETTINGS_STORE)
         .map_err(|e| AppError::internal(format!("Failed to open settings store: {}", e)))?;
-
-    // Try to load sync config
-    let sync = match store.get(SYNC_CONFIG_KEY) {
-        Some(value) => serde_json::from_value::<SyncConfig>(value.clone())
-            .unwrap_or_default()
-            .normalized(),
-        None => SyncConfig::default(),
-    };
 
     // Try to load collapse patterns
     let collapse_patterns = match store.get(COLLAPSE_PATTERNS_KEY) {
@@ -251,7 +239,6 @@ pub(crate) async fn load_settings(app: &AppHandle) -> Result<AppSettings, AppErr
     };
 
     Ok(AppSettings {
-        sync,
         collapse_patterns,
         theme,
         ui_font,
@@ -273,9 +260,7 @@ pub(crate) async fn save_settings(app: &AppHandle, settings: &AppSettings) -> Re
         .store(SETTINGS_STORE)
         .map_err(|e| AppError::internal(format!("Failed to open settings store: {}", e)))?;
 
-    // Save sync config
-    let sync_value = serde_json::to_value(&settings.sync)?;
-    store.set(SYNC_CONFIG_KEY, sync_value);
+    store.delete(LEGACY_SYNC_CONFIG_KEY);
 
     // Save collapse patterns
     let collapse_value = serde_json::to_value(&settings.collapse_patterns)?;
@@ -359,49 +344,6 @@ pub async fn update_settings(app: AppHandle, settings: AppSettings) -> Result<()
 
     // Update cache
     *settings_cache().write().await = settings;
-
-    Ok(())
-}
-
-/// Get the current sync configuration.
-///
-/// Convenience method that returns just the sync config.
-///
-/// # Returns
-/// Current sync settings
-#[tauri::command]
-pub async fn get_sync_settings(app: AppHandle) -> Result<SyncConfig, AppError> {
-    let settings = get_settings(app).await?;
-    Ok(settings.sync)
-}
-
-/// Update the sync configuration.
-///
-/// Convenience method that updates just the sync config.
-///
-/// # Arguments
-/// * `sync_config` - New sync settings
-#[tauri::command]
-pub async fn update_sync_settings(
-    app: AppHandle,
-    sync_handle: State<'_, SyncHandle>,
-    sync_config: SyncConfig,
-) -> Result<(), AppError> {
-    // Get current settings
-    let mut settings = load_settings(&app).await?;
-
-    // Update sync config (clamped to the allowed range)
-    let sync_config = sync_config.normalized();
-    settings.sync = sync_config.clone();
-
-    // Save
-    save_settings(&app, &settings).await?;
-
-    // Update cache
-    *settings_cache().write().await = settings;
-
-    // Notify the running sync engine so it picks up the new interval
-    sync_handle.update_config(sync_config).await?;
 
     Ok(())
 }
@@ -597,7 +539,8 @@ mod tests {
     #[test]
     fn test_default_settings() {
         let settings = AppSettings::default();
-        assert_eq!(settings.sync.interval_secs, 300);
+        assert!(settings.show_draft_mrs);
+        assert!(!settings.has_seen_product_tour);
     }
 
     #[test]

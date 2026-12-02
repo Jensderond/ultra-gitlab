@@ -324,13 +324,6 @@ export interface RetryActionsResponse {
 export type Theme = 'kanagawa-wave' | 'kanagawa-light' | 'loved' | 'custom';
 export type DiffViewMode = 'unified' | 'split';
 
-/** Backend sync engine config (snake_case on the wire, unlike the rest). */
-export interface SyncConfig {
-  interval_secs: number;
-  max_mrs_per_sync: number;
-  issue_interval_secs: number;
-}
-
 export interface CustomThemeColors {
   bg: string;
   text: string;
@@ -343,8 +336,6 @@ export interface CustomThemeColors {
  * The diff layout is a local preference (`features/settings/prefs.ts`).
  */
 export interface Settings {
-  /** `update_sync_settings` changes it and reschedules the engine. */
-  sync: SyncConfig;
   /** Any string on the backend; these are the built-in ids. */
   theme: Theme | (string & {});
   uiFont: string;

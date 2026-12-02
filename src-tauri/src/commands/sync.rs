@@ -5,7 +5,7 @@
 use crate::db::pool::DbPool;
 use crate::error::AppError;
 use crate::services::gitlab_client::{GitLabClient, GitLabClientConfig};
-use crate::services::sync_engine::{SyncConfig, SyncEngine, SyncHandle, SyncLogEntry};
+use crate::services::sync_engine::{SyncEngine, SyncHandle, SyncLogEntry};
 use crate::services::sync_events::{
     ActionSyncedPayload, AuthExpiredPayload, SyncPhase, SyncProgressPayload, ACTION_SYNCED_EVENT,
     AUTH_EXPIRED_EVENT, SYNC_PROGRESS_EVENT,
@@ -360,19 +360,4 @@ pub async fn discard_failed_action(
     action_id: i64,
 ) -> Result<(), AppError> {
     sync_queue::delete_action(pool.inner(), action_id).await
-}
-
-/// Get the current sync configuration.
-#[tauri::command]
-pub async fn get_sync_config(sync_handle: State<'_, SyncHandle>) -> Result<SyncConfig, AppError> {
-    Ok(sync_handle.get_config().await)
-}
-
-/// Update the sync configuration.
-#[tauri::command]
-pub async fn update_sync_config(
-    sync_handle: State<'_, SyncHandle>,
-    config: SyncConfig,
-) -> Result<(), AppError> {
-    sync_handle.update_config(config).await
 }

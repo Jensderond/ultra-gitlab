@@ -29,7 +29,7 @@ use commands::{
     check_notification_permission, get_notification_permission_status,
     request_notification_permission,
     get_mr_reviewers, get_notification_settings, get_pipeline_jobs, get_pipeline_statuses,
-    get_project_pipelines, get_settings, get_sync_config, get_sync_settings, get_sync_status,
+    get_project_pipelines, get_settings, get_sync_status,
     add_issue_note, get_cached_issue_detail, get_token_info,
     list_cached_issue_notes, list_cached_issues,
     list_issue_assignee_candidates, list_issue_projects, list_known_users, list_my_merge_requests,
@@ -51,8 +51,8 @@ use commands::{
     update_display_font, update_has_seen_product_tour,
     update_instance_token, update_keyboard_shortcuts, update_mr_list_condensed,
     update_notification_settings, update_session_cookie, update_settings,
-    update_show_draft_mrs, update_show_recently_merged_mrs, update_sync_config,
-    update_sync_settings, update_theme, update_ui_font, visit_pipeline_project,
+    update_show_draft_mrs, update_show_recently_merged_mrs,
+    update_theme, update_ui_font, visit_pipeline_project,
     set_ui_variant,
 };
 use commands::ui_variant::{load_ui_variant, UiVariant};
@@ -69,7 +69,6 @@ use tauri::{
 #[cfg(desktop)]
 use tauri_plugin_aptabase::EventTracker;
 use tauri_plugin_log::{Target, TargetKind};
-use tauri_plugin_store::StoreExt;
 #[cfg(desktop)]
 use user_notify::NotificationManager;
 
@@ -143,18 +142,6 @@ pub fn run() {
             // in its plugin setup); block_on would deadlock in that context.
             let app_handle = app.handle().clone();
 
-            // Load persisted sync config from settings store (fall back to defaults)
-            let sync_config: SyncConfig = app_handle
-                .store("settings.json")
-                .ok()
-                .and_then(|store| store.get("sync_config"))
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            log::info!(
-                "[sync] Loaded sync config: interval_secs={}, max_mrs_per_sync={}",
-                sync_config.interval_secs, sync_config.max_mrs_per_sync
-            );
-
             let (init_tx, init_rx) = std::sync::mpsc::sync_channel(1);
             tauri::async_runtime::spawn(async move {
                 let pool = db::initialize(&db_path)
@@ -163,7 +150,7 @@ pub fn run() {
 
                 // Start background sync engine (needs active Tokio runtime for tokio::spawn)
                 let sync_handle =
-                    SyncEngine::start_background(pool.clone(), sync_config, Arc::new(TauriEmitter(app_handle)));
+                    SyncEngine::start_background(pool.clone(), SyncConfig::default(), Arc::new(TauriEmitter(app_handle)));
                 log::info!("[sync] Background sync engine started");
 
                 let _ = init_tx.send((pool, sync_handle));
@@ -388,8 +375,6 @@ pub fn run() {
             get_sync_status,
             retry_failed_actions,
             discard_failed_action,
-            get_sync_config,
-            update_sync_config,
             get_settings,
             update_settings,
             update_mr_list_condensed,
@@ -397,8 +382,6 @@ pub fn run() {
             update_show_draft_mrs,
             update_show_recently_merged_mrs,
             update_keyboard_shortcuts,
-            get_sync_settings,
-            update_sync_settings,
             set_ui_variant,
             get_collapse_patterns,
             update_collapse_patterns,

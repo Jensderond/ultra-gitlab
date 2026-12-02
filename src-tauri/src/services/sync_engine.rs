@@ -28,7 +28,7 @@ use crate::services::sync_events::{
 };
 use crate::services::sync_processor;
 use crate::services::sync_queue;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -36,17 +36,33 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, RwLock};
 use tokio::time;
 
-/// Default sync interval in seconds (5 minutes per spec).
+/// Sync interval while an app window has focus. Not user-configurable: every
+/// running app polls the shared GitLab server, and freshness on opening the
+/// app comes from the focus catch-up sync rather than a short interval.
 pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 300;
 
-/// Shortest allowed sync interval. Every running app polls the shared GitLab
-/// server, so shorter intervals multiply load for little benefit.
-pub const MIN_SYNC_INTERVAL_SECS: u64 = 120;
-
-/// While no app window has focus, periodic syncs run at most this often (or
-/// at the configured interval if that is longer). Focusing the app catches up
-/// immediately when the last sync is older than the configured interval.
+/// While no app window has focus during office hours, periodic syncs run at
+/// most this often (or at the configured interval if that is longer).
+/// Focusing the app catches up immediately when the last sync is older than
+/// the configured interval.
 pub const BACKGROUND_SYNC_INTERVAL_SECS: u64 = 600;
+
+/// Background cadence outside office hours (evenings, nights, weekends):
+/// rarely anyone looking, but the cache should not go hours stale either.
+pub const OFF_HOURS_SYNC_INTERVAL_SECS: u64 = 2400;
+
+/// Office hours in local time, Monday to Friday: `[start, end)` hours.
+const OFFICE_HOURS: std::ops::Range<u32> = 8..18;
+
+/// How often the sync loop checks whether a periodic sync is due. The check
+/// is a clock comparison, so it is cheap; it keeps the real cadence close to
+/// the target even when macOS delays timers (sleep, App Nap).
+const SYNC_CHECK_SECS: u64 = 60;
+
+/// First retry after a sync that failed (e.g. the network was not back yet
+/// right after waking). Doubles per consecutive failure, capped at the
+/// regular cadence.
+const FAILED_SYNC_RETRY_SECS: u64 = 120;
 
 /// A manual (non-force) sync is skipped when the last sync of any kind
 /// completed cleanly less than this long ago: mashing refresh, or several UI
@@ -79,8 +95,9 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Sync engine configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Sync engine configuration. Fixed at the defaults in the app (the sync
+/// settings were removed); tests and benchmarks may construct their own.
+#[derive(Debug, Clone)]
 pub struct SyncConfig {
     /// Sync interval in seconds.
     pub interval_secs: u64,
@@ -90,12 +107,7 @@ pub struct SyncConfig {
 
     /// How often to refresh cached issues, in seconds. Issues change more
     /// slowly than MRs so this is typically a multiple of `interval_secs`.
-    #[serde(default = "default_issue_interval_secs")]
     pub issue_interval_secs: u64,
-}
-
-fn default_issue_interval_secs() -> u64 {
-    DEFAULT_ISSUE_SYNC_INTERVAL_SECS
 }
 
 impl Default for SyncConfig {
@@ -105,15 +117,6 @@ impl Default for SyncConfig {
             max_mrs_per_sync: 100,
             issue_interval_secs: DEFAULT_ISSUE_SYNC_INTERVAL_SECS,
         }
-    }
-}
-
-impl SyncConfig {
-    /// Clamp values to their allowed range. Older builds allowed a 1-minute
-    /// interval, so persisted configs can be below the current minimum.
-    pub fn normalized(mut self) -> Self {
-        self.interval_secs = self.interval_secs.max(MIN_SYNC_INTERVAL_SECS);
-        self
     }
 }
 
@@ -176,7 +179,7 @@ struct FetchedMrs {
 }
 
 /// Result of a sync operation.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SyncResult {
     /// Number of MRs fetched/updated.
     pub mr_count: i64,
@@ -212,9 +215,6 @@ pub enum SyncCommand {
 
     /// Run the auto-run (manual job) processor immediately.
     ProcessAutoRun,
-
-    /// Update the sync configuration.
-    UpdateConfig(SyncConfig),
 
     /// An app window gained focus: sync now if the last sync is older than
     /// the configured interval (periodic syncs are throttled in the background).
@@ -282,6 +282,97 @@ fn sync_was_clean(result: &Result<SyncResult, AppError>) -> bool {
     matches!(result, Ok(r) if r.errors.is_empty())
 }
 
+/// Wall-clock time since `t`. Sync freshness must use the wall clock: on
+/// macOS `Instant` (and tokio timers) stop while the machine sleeps, so after
+/// a night with the lid closed an `Instant` says the last sync was minutes
+/// ago. A clock set backwards reads as "long ago", so the next check syncs.
+fn wall_elapsed(t: SystemTime) -> Duration {
+    SystemTime::now().duration_since(t).unwrap_or(Duration::MAX)
+}
+
+/// Monday to Friday, inside `OFFICE_HOURS` (local time).
+fn is_office_hours(local: chrono::NaiveDateTime) -> bool {
+    use chrono::{Datelike, Timelike, Weekday};
+    !matches!(local.weekday(), Weekday::Sat | Weekday::Sun) && OFFICE_HOURS.contains(&local.hour())
+}
+
+/// How old the last sync attempt may get before the loop syncs again.
+///
+/// Focused: the configured interval. In the background: at least
+/// `BACKGROUND_SYNC_INTERVAL_SECS` during office hours and
+/// `OFF_HOURS_SYNC_INTERVAL_SECS` outside them. After `failures` consecutive
+/// failed attempts it retries sooner (2, 4, 8… minutes), never later than
+/// the regular cadence.
+fn periodic_sync_period(
+    focused: bool,
+    interval_secs: u64,
+    local: chrono::NaiveDateTime,
+    failures: u32,
+) -> Duration {
+    let regular = if focused {
+        interval_secs
+    } else if is_office_hours(local) {
+        interval_secs.max(BACKGROUND_SYNC_INTERVAL_SECS)
+    } else {
+        interval_secs.max(OFF_HOURS_SYNC_INTERVAL_SECS)
+    };
+    let secs = match failures {
+        0 => regular,
+        n => FAILED_SYNC_RETRY_SECS
+            .saturating_mul(1 << (n - 1).min(16))
+            .min(regular),
+    };
+    Duration::from_secs(secs)
+}
+
+/// When the sync loop last ran a full sync, by the wall clock.
+struct SyncClock {
+    /// Completion of the last sync attempt, clean or not.
+    last_attempt: SystemTime,
+    /// Completion of the last attempt, if it was clean (feeds the manual
+    /// cooldown, so a retry after a failure is never throttled).
+    last_clean: Option<SystemTime>,
+    /// Failed attempts in a row (speeds up the next retry).
+    failures: u32,
+}
+
+impl SyncClock {
+    fn after(result: &Result<SyncResult, AppError>) -> Self {
+        let mut clock = Self {
+            last_attempt: UNIX_EPOCH,
+            last_clean: None,
+            failures: 0,
+        };
+        clock.record(result);
+        clock
+    }
+
+    fn record(&mut self, result: &Result<SyncResult, AppError>) {
+        self.last_attempt = SystemTime::now();
+        if sync_was_clean(result) {
+            self.last_clean = Some(self.last_attempt);
+            self.failures = 0;
+        } else {
+            self.last_clean = None;
+            self.failures = self.failures.saturating_add(1);
+        }
+    }
+
+    fn since_attempt(&self) -> Duration {
+        wall_elapsed(self.last_attempt)
+    }
+
+    fn since_clean(&self) -> Option<Duration> {
+        self.last_clean.map(wall_elapsed)
+    }
+
+    /// Whether a periodic sync is due now.
+    fn due(&self, focused: bool, interval_secs: u64) -> bool {
+        let local = chrono::Local::now().naive_local();
+        self.since_attempt() >= periodic_sync_period(focused, interval_secs, local, self.failures)
+    }
+}
+
 /// Lightweight handle for controlling the background sync engine.
 ///
 /// Managed as Tauri state. Communicates with the background sync loop
@@ -291,11 +382,8 @@ pub struct SyncHandle {
     /// Command channel sender.
     command_tx: mpsc::Sender<SyncCommand>,
 
-    /// Shared configuration (readable without locking the engine).
-    config: Arc<RwLock<SyncConfig>>,
-
-    /// Whether any app window has focus. Periodic syncs slow down to
-    /// `BACKGROUND_SYNC_INTERVAL_SECS` while this is false.
+    /// Whether any app window has focus. Periodic syncs slow down to the
+    /// background cadence (see `periodic_sync_period`) while this is false.
     app_focused: Arc<AtomicBool>,
 
     /// Coalesced manual sync requests (see `PendingManualSync`).
@@ -385,19 +473,6 @@ impl SyncHandle {
         ])
         .await
     }
-
-    /// Update the sync configuration.
-    pub async fn update_config(&self, config: SyncConfig) -> Result<(), AppError> {
-        self.command_tx
-            .send(SyncCommand::UpdateConfig(config))
-            .await
-            .map_err(|_| AppError::internal("Sync engine not running"))
-    }
-
-    /// Get the current configuration.
-    pub async fn get_config(&self) -> SyncConfig {
-        self.config.read().await.clone()
-    }
 }
 
 /// Background sync engine.
@@ -430,7 +505,7 @@ pub struct SyncEngine {
 
     /// Last time the issue cache was refreshed, keyed by instance id.
     /// Empty key means "never synced this session" so the next run will fetch.
-    last_issue_sync: Arc<RwLock<HashMap<i64, Instant>>>,
+    last_issue_sync: Arc<RwLock<HashMap<i64, SystemTime>>>,
 
     /// Authenticated user per instance, keyed by instance id and the token it
     /// was validated with. Avoids a validate_token API call on every sync tick;
@@ -525,15 +600,14 @@ impl SyncEngine {
     ///
     /// Spawns a background task that owns the engine and runs sync at the
     /// configured interval. Returns a lightweight `SyncHandle` for sending
-    /// commands (trigger, config update, stop) without holding a lock.
+    /// commands (trigger, flush, stop) without holding a lock.
     pub fn start_background(
         pool: DbPool,
         config: SyncConfig,
         emitter: Arc<dyn EventEmitter>,
     ) -> SyncHandle {
         let (tx, mut rx) = mpsc::channel::<SyncCommand>(16);
-        let config_shared = Arc::new(RwLock::new(config.normalized()));
-        let config_for_task = config_shared.clone();
+        let config_for_task = Arc::new(RwLock::new(config));
         // Assume focused until the window system says otherwise (iOS never
         // reports focus changes, so it keeps the configured interval).
         let app_focused = Arc::new(AtomicBool::new(true));
@@ -564,8 +638,7 @@ impl SyncEngine {
             // Run initial sync immediately
             eprintln!("[sync] Running initial background sync...");
             let initial = engine.run_sync().await;
-            // Completion time of the last sync that ran without errors.
-            let mut last_clean_sync = sync_was_clean(&initial).then(Instant::now);
+            let mut clock = SyncClock::after(&initial);
             match initial {
                 Ok(r) => {
                     eprintln!(
@@ -581,9 +654,12 @@ impl SyncEngine {
                 Err(e) => eprintln!("[sync] Initial sync error: {}", e),
             }
 
-            let mut last_sync = Instant::now();
-            let interval_secs = { engine.config.read().await.interval_secs };
-            let mut interval = sync_ticker(Duration::from_secs(interval_secs));
+            // Periodic syncs are driven by wall-clock age checks rather than a
+            // ticker of the sync interval: tokio timers pause while macOS
+            // sleeps, so a 5-minute ticker can leave data hours old after a
+            // night with the lid closed. Checking every minute also syncs
+            // promptly after waking.
+            let mut check = sync_ticker(Duration::from_secs(SYNC_CHECK_SECS));
 
             // Fast ticker for auto-run claims: a deploy shouldn't wait up to
             // 5 minutes after the build finishes. Each tick is a cheap local
@@ -592,24 +668,26 @@ impl SyncEngine {
 
             loop {
                 tokio::select! {
-                    _ = interval.tick() => {
-                        // Throttle while the app is in the background: nobody
-                        // is looking, so a slower cadence is enough to keep
-                        // notifications flowing without polling GitLab 24/7.
+                    _ = check.tick() => {
+                        // Throttled while the app is in the background (more
+                        // so outside office hours): nobody is looking, so a
+                        // slower cadence keeps notifications and the offline
+                        // cache fresh without polling GitLab 24/7.
                         let interval_secs = { engine.config.read().await.interval_secs };
-                        let background_secs = interval_secs.max(BACKGROUND_SYNC_INTERVAL_SECS);
-                        if !focused_for_task.load(Ordering::Relaxed)
-                            && last_sync.elapsed() < Duration::from_secs(background_secs)
-                        {
+                        let focused = focused_for_task.load(Ordering::Relaxed);
+                        if !clock.due(focused, interval_secs) {
                             continue;
                         }
-                        eprintln!("[sync] Running periodic background sync...");
+                        eprintln!(
+                            "[sync] Running periodic sync ({}, last attempt {}s ago)...",
+                            if focused { "focused" } else { "background" },
+                            clock.since_attempt().as_secs()
+                        );
                         let result = engine.run_sync().await;
                         if let Err(e) = &result {
                             eprintln!("[sync] Periodic sync error: {}", e);
                         }
-                        last_sync = Instant::now();
-                        last_clean_sync = sync_was_clean(&result).then_some(last_sync);
+                        clock.record(&result);
                     }
                     _ = auto_run_interval.tick() => {
                         if let Ok(true) = crate::db::auto_run::has_active_claims(&engine.pool).await {
@@ -622,7 +700,7 @@ impl SyncEngine {
                                 // Requests that arrived while this one was
                                 // queued are merged into the pending state.
                                 let force = pending_for_task.take().unwrap_or(false) || force;
-                                match manual_sync_decision(force, last_clean_sync.map(|t| t.elapsed())) {
+                                match manual_sync_decision(force, clock.since_clean()) {
                                     ManualSyncDecision::Cooldown(since) => {
                                         eprintln!(
                                             "[sync] Manual sync skipped: last sync {}s ago",
@@ -636,23 +714,22 @@ impl SyncEngine {
                                         if let Err(e) = &result {
                                             eprintln!("[sync] Manual sync error: {}", e);
                                         }
-                                        last_sync = Instant::now();
-                                        last_clean_sync = sync_was_clean(&result).then_some(last_sync);
-                                        interval.reset();
+                                        clock.record(&result);
                                     }
                                 }
                             }
                             SyncCommand::AppFocused => {
                                 let interval_secs = { engine.config.read().await.interval_secs };
-                                if last_sync.elapsed() >= Duration::from_secs(interval_secs) {
-                                    eprintln!("[sync] App focused with stale data, syncing now");
+                                if clock.due(true, interval_secs) {
+                                    eprintln!(
+                                        "[sync] App focused with stale data (last attempt {}s ago), syncing now",
+                                        clock.since_attempt().as_secs()
+                                    );
                                     let result = engine.run_sync().await;
                                     if let Err(e) = &result {
                                         eprintln!("[sync] Focus sync error: {}", e);
                                     }
-                                    last_sync = Instant::now();
-                                    last_clean_sync = sync_was_clean(&result).then_some(last_sync);
-                                    interval.reset();
+                                    clock.record(&result);
                                 }
                             }
                             SyncCommand::FlushActions(action_types) => {
@@ -669,12 +746,6 @@ impl SyncEngine {
                                 eprintln!("[sync] Processing auto-run claims (on-demand)");
                                 engine.process_auto_run_claims().await;
                             }
-                        SyncCommand::UpdateConfig(new_config) => {
-                                let new_config = new_config.normalized();
-                                eprintln!("[sync] Config updated, interval={}s", new_config.interval_secs);
-                                interval = sync_ticker(Duration::from_secs(new_config.interval_secs));
-                                *engine.config.write().await = new_config;
-                            }
                             SyncCommand::Stop => {
                                 eprintln!("[sync] Sync engine stopping");
                                 break;
@@ -688,7 +759,6 @@ impl SyncEngine {
 
         SyncHandle {
             command_tx: tx,
-            config: config_shared,
             app_focused,
             pending_manual,
         }
@@ -1269,7 +1339,7 @@ impl SyncEngine {
         let due = {
             let last = self.last_issue_sync.read().await;
             last.get(&instance.id)
-                .map(|t| t.elapsed() >= Duration::from_secs(interval_secs))
+                .map(|t| wall_elapsed(*t) >= Duration::from_secs(interval_secs))
                 .unwrap_or(true)
         };
         if !due {
@@ -1285,7 +1355,7 @@ impl SyncEngine {
                 self.last_issue_sync
                     .write()
                     .await
-                    .insert(instance.id, Instant::now());
+                    .insert(instance.id, SystemTime::now());
                 self.emit_event(
                     ISSUES_UPDATED_EVENT,
                     &IssuesUpdatedPayload {
@@ -4088,15 +4158,6 @@ mod tests {
         assert_eq!(config.max_mrs_per_sync, 100);
     }
 
-    #[test]
-    fn test_normalized_clamps_short_interval() {
-        let legacy = SyncConfig { interval_secs: 60, ..SyncConfig::default() };
-        assert_eq!(legacy.normalized().interval_secs, MIN_SYNC_INTERVAL_SECS);
-
-        let fine = SyncConfig { interval_secs: 900, ..SyncConfig::default() };
-        assert_eq!(fine.normalized().interval_secs, 900);
-    }
-
     #[tokio::test(start_paused = true)]
     async fn test_sync_ticker_does_not_burst_after_slow_sync() {
         let mut ticker = sync_ticker(Duration::from_secs(120));
@@ -4107,6 +4168,87 @@ mod tests {
         let after = time::Instant::now();
         ticker.tick().await; // …and the next one waits a full period
         assert!(time::Instant::now() - after >= Duration::from_secs(120));
+    }
+
+    /// 2026-11-30 is a Monday.
+    fn local(day: u32, hour: u32, min: u32) -> chrono::NaiveDateTime {
+        chrono::NaiveDate::from_ymd_opt(2026, 11, day)
+            .unwrap()
+            .and_hms_opt(hour, min, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_office_hours() {
+        assert!(is_office_hours(local(30, 8, 0))); // Monday morning
+        assert!(is_office_hours(local(30, 17, 59)));
+        assert!(!is_office_hours(local(30, 18, 0)));
+        assert!(!is_office_hours(local(30, 7, 59)));
+        assert!(!is_office_hours(local(28, 10, 0))); // Saturday
+        assert!(!is_office_hours(local(29, 10, 0))); // Sunday
+    }
+
+    #[test]
+    fn test_periodic_sync_period() {
+        let secs = |focused, interval, at, failures| {
+            periodic_sync_period(focused, interval, at, failures).as_secs()
+        };
+        let workday = local(30, 10, 0);
+        let evening = local(30, 22, 0);
+
+        // Focused: the configured interval, any time of day.
+        assert_eq!(secs(true, 300, workday, 0), 300);
+        assert_eq!(secs(true, 300, evening, 0), 300);
+        // Background: 10 min in office hours, 40 min outside them.
+        assert_eq!(secs(false, 300, workday, 0), BACKGROUND_SYNC_INTERVAL_SECS);
+        assert_eq!(secs(false, 300, evening, 0), OFF_HOURS_SYNC_INTERVAL_SECS);
+        // A longer configured interval always wins.
+        assert_eq!(secs(false, 900, workday, 0), 900);
+        assert_eq!(secs(false, 3600, evening, 0), 3600);
+        // Failures retry sooner, backing off up to the regular cadence.
+        assert_eq!(secs(false, 300, evening, 1), 120);
+        assert_eq!(secs(false, 300, evening, 2), 240);
+        assert_eq!(secs(false, 300, evening, 3), 480);
+        assert_eq!(secs(false, 300, workday, 4), BACKGROUND_SYNC_INTERVAL_SECS);
+        assert_eq!(secs(true, 300, workday, 2), 240);
+        assert_eq!(secs(true, 300, workday, 3), 300);
+        assert_eq!(secs(false, 300, evening, u32::MAX), OFF_HOURS_SYNC_INTERVAL_SECS);
+    }
+
+    #[test]
+    fn test_wall_elapsed_counts_real_time() {
+        let hours_ago = SystemTime::now() - Duration::from_secs(20 * 3600);
+        assert!(wall_elapsed(hours_ago) >= Duration::from_secs(20 * 3600));
+        // A clock set backwards reads as stale, never as fresh.
+        let future = SystemTime::now() + Duration::from_secs(3600);
+        assert_eq!(wall_elapsed(future), Duration::MAX);
+    }
+
+    #[test]
+    fn test_sync_clock_after_sleep_is_due() {
+        let ok: Result<SyncResult, AppError> = Ok(SyncResult::default());
+        let failed: Result<SyncResult, AppError> = Err(AppError::internal("offline"));
+
+        let mut clock = SyncClock::after(&ok);
+        assert!(!clock.due(true, 300));
+        assert!(!clock.due(false, 300));
+        assert!(clock.since_clean().is_some());
+
+        // The last sync was 20 hours ago by the wall clock (the machine slept
+        // through most of it): both a focus and a background check sync now.
+        clock.last_attempt = SystemTime::now() - Duration::from_secs(20 * 3600);
+        assert!(clock.due(true, 300));
+        assert!(clock.due(false, 300));
+
+        // A failed attempt counts toward the backoff and lifts the cooldown;
+        // a clean one resets both.
+        clock.record(&failed);
+        clock.record(&failed);
+        assert_eq!(clock.failures, 2);
+        assert_eq!(clock.since_clean(), None);
+        clock.record(&ok);
+        assert_eq!(clock.failures, 0);
+        assert!(clock.since_clean().is_some());
     }
 
     #[test]

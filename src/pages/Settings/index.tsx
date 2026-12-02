@@ -9,7 +9,7 @@
  * picking a category navigates to its detail page with a back button.
  *
  * The rail doubles as a status board: each category shows its live value
- * (current theme, sync interval, instance count, …).
+ * (current theme, instance count, …).
  */
 
 import { useState, useEffect } from 'react';
@@ -21,14 +21,12 @@ import { isIOS, isTauri } from '../../services/transport';
 import { getNotificationSettings } from '../../services/tauri';
 import type { UpdateCheckerState } from '../../hooks/useUpdateChecker';
 import type { NotificationSettings } from '../../types';
-import { useSyncSettingsQuery } from '../../hooks/queries/useSyncSettingsQuery';
 import { useInstancesQuery } from '../../hooks/queries/useInstancesQuery';
 import useTheme from '../../hooks/useTheme';
 import { useSmallScreen } from '../../hooks/useSmallScreen';
 import UpdatesSection from './UpdatesSection';
 import NativeUiSection from './NativeUiSection';
 import InstancesSection from './InstancesSection';
-import SyncSettingsSection from './SyncSettingsSection';
 import CliSection from './CliSection';
 import AppearanceSection from './AppearanceSection';
 import NotificationsSection from './NotificationsSection';
@@ -44,7 +42,6 @@ interface SettingsProps {
 
 type SectionId =
   | 'instances'
-  | 'sync'
   | 'custom-filter'
   | 'appearance'
   | 'notifications'
@@ -77,11 +74,6 @@ const SECTION_GROUPS: SectionGroup[] = [
         id: 'instances',
         label: 'GitLab Instances',
         description: 'Connected servers and access tokens',
-      },
-      {
-        id: 'sync',
-        label: 'Sync',
-        description: 'How often merge request data refreshes',
       },
       {
         id: 'custom-filter',
@@ -158,11 +150,6 @@ const SECTION_GROUPS: SectionGroup[] = [
   },
 ];
 
-/** Map sync interval seconds to display label. */
-const SYNC_INTERVAL_LABELS: Record<number, string> = {
-  60: '1 min', 120: '2 min', 300: '5 min', 600: '10 min', 900: '15 min', 1800: '30 min',
-};
-
 function useNotificationSubtitle(): string | undefined {
   const [settings, setSettings] = useState<NotificationSettings | null>(null);
   useEffect(() => {
@@ -201,7 +188,6 @@ function SectionContent({
 }) {
   switch (id) {
     case 'instances': return <InstancesSection />;
-    case 'sync': return <SyncSettingsSection />;
     case 'custom-filter': return <CustomFilterSection />;
     case 'appearance': return <AppearanceSection highlightCondensed={highlightCondensed} />;
     case 'notifications': return <NotificationsSection />;
@@ -221,7 +207,6 @@ export default function Settings({ updateChecker }: SettingsProps) {
   const { section: sectionParam } = useParams<{ section: string }>();
   const isSmallScreen = useSmallScreen();
   const location = useLocation();
-  const syncQuery = useSyncSettingsQuery();
   const instancesQuery = useInstancesQuery();
   const { theme } = useTheme();
   const notifSubtitle = useNotificationSubtitle();
@@ -247,9 +232,6 @@ export default function Settings({ updateChecker }: SettingsProps) {
   const updateAvailable = updateChecker?.available ?? false;
   const values: Partial<Record<SectionId, string>> = {
     instances: instancesQuery.data ? String(instancesQuery.data.length) : undefined,
-    sync: syncQuery.data
-      ? SYNC_INTERVAL_LABELS[syncQuery.data.interval_secs] ?? `${syncQuery.data.interval_secs}s`
-      : undefined,
     appearance: theme.name,
     notifications: notifSubtitle,
     updates: updateAvailable ? 'Update available' : appVersion ? `v${appVersion}` : undefined,

@@ -83,12 +83,12 @@ pub use pipeline::{
 pub use reviewers::get_mr_reviewers;
 pub use snooze::{snooze_mr, unsnooze_mr};
 pub use settings::{
-    get_collapse_patterns, get_settings, get_sync_settings, update_collapse_patterns,
+    get_collapse_patterns, get_settings, update_collapse_patterns,
     update_custom_theme_colors, update_diffs_font, update_display_font,
     update_has_seen_product_tour, update_keyboard_shortcuts, update_mr_list_condensed, update_settings,
-    update_show_draft_mrs, update_show_recently_merged_mrs, update_sync_settings, update_theme, update_ui_font,
+    update_show_draft_mrs, update_show_recently_merged_mrs, update_theme, update_ui_font,
 };
 pub use sync::{
-    discard_failed_action, get_action_counts, get_sync_config, get_sync_status,
-    retry_failed_actions, trigger_sync, update_sync_config,
+    discard_failed_action, get_action_counts, get_sync_status,
+    retry_failed_actions, trigger_sync,
 };

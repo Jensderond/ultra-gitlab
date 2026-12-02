@@ -7,10 +7,12 @@ import {
 } from '../../services/tauri';
 import type { CustomMrFilter, GitLabInstance } from '../../types';
 import { useInstancesQuery } from '../../hooks/queries/useInstancesQuery';
-import { useSyncSettingsQuery } from '../../hooks/queries/useSyncSettingsQuery';
 import { useToast } from '../../components/Toast';
 import { SettingsGroup, SettingsRow } from './SettingsGroup';
 import ToggleSwitch from './ToggleSwitch';
+
+/** MRs fetched per sync and instance (`SyncConfig::max_mrs_per_sync` in the backend). */
+const SYNC_MR_LIMIT = 100;
 
 function emptyFilter(instanceId: number): CustomMrFilter {
   return {
@@ -53,13 +55,7 @@ function normalizeFilter(filter: CustomMrFilter): CustomMrFilter {
   };
 }
 
-function InstanceFilterCard({
-  instance,
-  maxMrsPerSync,
-}: {
-  instance: GitLabInstance;
-  maxMrsPerSync: number | undefined;
-}) {
+function InstanceFilterCard({ instance }: { instance: GitLabInstance }) {
   const { addToast } = useToast();
   const [filter, setFilter] = useState<CustomMrFilter | null>(null);
   const [saving, setSaving] = useState(false);
@@ -116,7 +112,7 @@ function InstanceFilterCard({
   }
 
   const overCap =
-    matchCount !== null && maxMrsPerSync !== undefined && matchCount > maxMrsPerSync;
+    matchCount !== null && matchCount > SYNC_MR_LIMIT;
 
   return (
     <SettingsGroup
@@ -129,7 +125,7 @@ function InstanceFilterCard({
               : matchCount === null
                 ? 'Counting matching MRs…'
                 : overCap
-                  ? `${matchCount} MRs match — more than the sync limit of ${maxMrsPerSync}; the list will be truncated`
+                  ? `${matchCount} MRs match — more than the sync limit of ${SYNC_MR_LIMIT}; the list will be truncated`
                   : `${matchCount} open MRs match this filter`}
           </span>
         )
@@ -205,7 +201,6 @@ function InstanceFilterCard({
  */
 export default function CustomFilterSection() {
   const instancesQuery = useInstancesQuery();
-  const syncQuery = useSyncSettingsQuery();
 
   if (!instancesQuery.data) return null;
   if (instancesQuery.data.length === 0) {
@@ -215,11 +210,7 @@ export default function CustomFilterSection() {
   return (
     <div className="custom-filter-section">
       {instancesQuery.data.map((instance) => (
-        <InstanceFilterCard
-          key={instance.id}
-          instance={instance}
-          maxMrsPerSync={syncQuery.data?.max_mrs_per_sync}
-        />
+        <InstanceFilterCard key={instance.id} instance={instance} />
       ))}
     </div>
   );

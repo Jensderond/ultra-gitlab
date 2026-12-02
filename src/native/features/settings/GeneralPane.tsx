@@ -10,15 +10,7 @@ import { ago } from '../../lib/format';
 import { Button, Spinner, Switch, toast } from '../../ui/components';
 import { switchUiVariant } from '../../../uiVariant';
 import { UpdatesGroup } from '../updates/UpdatesGroup';
-import { Group, Row, Select } from './form';
-
-const INTERVALS = [
-  { value: 120, label: 'Every 2 minutes' },
-  { value: 300, label: 'Every 5 minutes' },
-  { value: 600, label: 'Every 10 minutes' },
-  { value: 900, label: 'Every 15 minutes' },
-  { value: 1800, label: 'Every 30 minutes' },
-];
+import { Group, Row } from './form';
 
 /** Optimistically change settings, then persist; roll back on failure. */
 export async function updateSettings(patch: Partial<Settings>, alsoInvalidate: unknown[][] = []) {
@@ -49,22 +41,6 @@ export function GeneralPane() {
     );
   }
 
-  const interval = settings.sync?.interval_secs ?? 300;
-  const intervals = INTERVALS.some((o) => o.value === interval)
-    ? INTERVALS
-    : [...INTERVALS, { value: interval, label: `Every ${Math.round(interval / 60)} minutes` }].sort((a, b) => a.value - b.value);
-
-  const changeInterval = async (secs: number) => {
-    const sync = { ...settings.sync, interval_secs: secs };
-    setData<Settings | undefined>(['settings'], (prev) => (prev ? { ...prev, sync } : prev));
-    try {
-      await api.updateSyncSettings(sync);
-    } catch (e) {
-      toast(`Couldn't change the sync interval: ${(e as Error).message}`, { tone: 'error' });
-    }
-    void invalidate(['settings']);
-  };
-
   const syncNow = async () => {
     setSyncing(true);
     try {
@@ -82,20 +58,10 @@ export function GeneralPane() {
 
   return (
     <>
-      <Group title="Sync">
-        <Row
-          label="Check GitLab for changes"
-          description="Ultra GitLab keeps a local copy and refreshes it in the background."
-          htmlFor="st-interval"
-        >
-          <Select id="st-interval" value={interval} onChange={(e) => void changeInterval(Number(e.target.value))}>
-            {intervals.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.label}
-              </option>
-            ))}
-          </Select>
-        </Row>
+      <Group
+        title="Sync"
+        footer="Ultra GitLab keeps a local copy and refreshes it in the background, and right away when you come back to the app."
+      >
         <Row
           label="Last synced"
           description={

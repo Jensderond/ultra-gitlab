@@ -596,7 +596,6 @@ export const syncStatus: SyncStatusWire = {
 // ============================================================================
 
 export const settings: Settings = {
-  sync: { interval_secs: 300, max_mrs_per_sync: 100, issue_interval_secs: 900 },
   theme: 'kanagawa-wave',
   uiFont: 'system-ui',
   displayFont: 'monospace',
