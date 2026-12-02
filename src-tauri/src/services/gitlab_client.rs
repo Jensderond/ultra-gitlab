@@ -172,6 +172,10 @@ pub struct GitLabMergeRequest {
     pub assignees: Option<Vec<GitLabUser>>,
     pub detailed_merge_status: Option<String>,
     pub head_pipeline: Option<GitLabHeadPipeline>,
+    /// Only returned by the single-MR endpoint, which `get_merge_request`
+    /// asks for it.
+    #[serde(default)]
+    pub rebase_in_progress: Option<bool>,
 }
 
 /// GitLab user from API.
@@ -1019,7 +1023,13 @@ impl GitLabClient {
     ) -> Result<GitLabMergeRequest, AppError> {
         let endpoint = format!("/projects/{}/merge_requests/{}", project_id, mr_iid);
         let url = self.api_url(&endpoint);
-        let response = self.send_with_retry(self.client.get(&url)).await?;
+        let response = self
+            .send_with_retry(
+                self.client
+                    .get(&url)
+                    .query(&[("include_rebase_in_progress", "true")]),
+            )
+            .await?;
         self.handle_response(response, &endpoint).await
     }
 
