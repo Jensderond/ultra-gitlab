@@ -65,7 +65,10 @@ jobs:
 
   bump-and-tag:
     needs: [typecheck, test]
-    runs-on: macos-latest
+    # Only edits version strings and the lockfile, so no macOS runner needed
+    # (those queue for a long time and were twice dropped before starting).
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -76,16 +79,10 @@ jobs:
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
 
+      # For `cargo update -p ...` in bump-version.ts, which only rewrites
+      # Cargo.lock and doesn't build anything.
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          shared-key: release-rust
 
       - name: Bump version
         run: bun run scripts/bump-version.ts ${{ inputs.version }}
