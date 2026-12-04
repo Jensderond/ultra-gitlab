@@ -5,11 +5,13 @@
 
 import {
   forwardRef,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
   type ButtonHTMLAttributes,
+  type CSSProperties,
   type InputHTMLAttributes,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
@@ -578,54 +580,243 @@ export function Sheet({
 
 /* Toasts ------------------------------------------------------------------ */
 
+/*
+ * Toasts stack like a deck: the newest sits in front, up to two more peek out
+ * behind it. Hovering (or tabbing into) the stack fans it out so every toast
+ * can be read, acted on or dismissed. Timers pause while the stack is open or
+ * the window is hidden, so a burst of notifications can't vanish unread.
+ */
+
 interface ToastItem {
   id: number;
   message: ReactNode;
   tone: 'info' | 'error' | 'success';
   action?: { label: string; run: () => void };
+  leaving: boolean;
 }
+
+/** Toasts peeking out behind the front one while collapsed. */
+const TOAST_PEEK = 3;
+/** Older toasts are dropped beyond this many. */
+const TOAST_MAX = 20;
+const TOAST_GAP = 8;
+/** Matches the exit transition in components.css. */
+const TOAST_EXIT_MS = 200;
 
 let toastId = 0;
 const toastListeners = new Set<(items: ToastItem[]) => void>();
 let toasts: ToastItem[] = [];
+const toastTimers = new Map<number, { remaining: number; started: number; timer?: ReturnType<typeof setTimeout> }>();
+let toastsPaused = false;
 
 function emitToasts() {
   toastListeners.forEach((l) => l(toasts));
+}
+
+function startToastTimer(id: number) {
+  const t = toastTimers.get(id);
+  if (!t || t.timer) return;
+  t.started = Date.now();
+  t.timer = setTimeout(() => dismissToast(id), t.remaining);
+}
+
+function pauseToasts() {
+  if (toastsPaused) return;
+  toastsPaused = true;
+  const now = Date.now();
+  for (const t of toastTimers.values()) {
+    if (!t.timer) continue;
+    clearTimeout(t.timer);
+    t.timer = undefined;
+    t.remaining = Math.max(1000, t.remaining - (now - t.started));
+  }
+}
+
+function resumeToasts() {
+  if (!toastsPaused) return;
+  toastsPaused = false;
+  toastTimers.forEach((_, id) => startToastTimer(id));
+}
+
+export function dismissToast(id: number) {
+  const t = toastTimers.get(id);
+  if (t?.timer) clearTimeout(t.timer);
+  toastTimers.delete(id);
+  if (!toasts.some((x) => x.id === id && !x.leaving)) return;
+  toasts = toasts.map((x) => (x.id === id ? { ...x, leaving: true } : x));
+  emitToasts();
+  setTimeout(() => {
+    toasts = toasts.filter((x) => x.id !== id);
+    emitToasts();
+  }, TOAST_EXIT_MS);
 }
 
 export function toast(
   message: ReactNode,
   options: { tone?: ToastItem['tone']; action?: ToastItem['action']; duration?: number } = {},
 ) {
-  const item: ToastItem = { id: ++toastId, message, tone: options.tone ?? 'info', action: options.action };
+  const tone = options.tone ?? 'info';
+  const item: ToastItem = { id: ++toastId, message, tone, action: options.action, leaving: false };
   toasts = [...toasts, item];
+  toastTimers.set(item.id, { remaining: options.duration ?? (tone === 'error' ? 6000 : 3200), started: 0 });
+  if (!toastsPaused) startToastTimer(item.id);
+  const live = toasts.filter((x) => !x.leaving);
+  live.slice(0, Math.max(0, live.length - TOAST_MAX)).forEach((x) => dismissToast(x.id));
   emitToasts();
-  setTimeout(() => {
-    toasts = toasts.filter((t) => t.id !== item.id);
-    emitToasts();
-  }, options.duration ?? (item.tone === 'error' ? 6000 : 3200));
 }
 
 export function Toaster() {
-  const [items, setItems] = useState<ToastItem[]>([]);
+  const [items, setItems] = useState<ToastItem[]>(toasts);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [heights, setHeights] = useState<Record<number, number>>({});
+  const collapseTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const live = items.filter((t) => !t.leaving);
+  const expanded = (hovered || focused) && live.length > 0;
+
   useEffect(() => {
-    toastListeners.add(setItems);
-    return () => void toastListeners.delete(setItems);
+    const onChange = (next: ToastItem[]) => {
+      setItems(next);
+      // The stack can empty under the pointer, with no mouseleave to follow.
+      if (!next.some((t) => !t.leaving)) {
+        setHovered(false);
+        setFocused(false);
+      }
+    };
+    toastListeners.add(onChange);
+    return () => {
+      toastListeners.delete(onChange);
+      clearTimeout(collapseTimer.current);
+    };
   }, []);
+
+  useEffect(() => {
+    const update = () => (expanded || document.hidden ? pauseToasts() : resumeToasts());
+    update();
+    document.addEventListener('visibilitychange', update);
+    return () => document.removeEventListener('visibilitychange', update);
+  }, [expanded]);
+
+  const measure = useCallback((id: number, height: number) => {
+    setHeights((prev) => (prev[id] === height ? prev : { ...prev, [id]: height }));
+  }, []);
+
+  // Newest first. Leaving toasts keep the slot they had, so they fade in place.
+  const newestFirst = [...items].reverse();
+  const frontHeight = heights[live[live.length - 1]?.id];
+  const maxStack = window.innerHeight - 96;
+  let offset = 0;
+  let slot = 0;
+  let stackHeight = 0;
+  const layout = newestFirst.map((t) => {
+    const index = slot;
+    const top = offset;
+    const height = heights[t.id];
+    if (!t.leaving) {
+      slot += 1;
+      offset += (height ?? 0) + TOAST_GAP;
+    }
+    const fits = top + (height ?? 0) <= maxStack;
+    if (!t.leaving && fits) stackHeight = top + (height ?? 0);
+    const visible = expanded ? fits : index < TOAST_PEEK;
+    const style = {
+      zIndex: live.length - index,
+      height: expanded || index === 0 ? height : frontHeight,
+      '--toast-y': expanded ? `${-top}px` : `${-index * 10}px`,
+      '--toast-scale': expanded ? 1 : 1 - index * 0.05,
+      opacity: visible && !t.leaving ? 1 : 0,
+    } as CSSProperties;
+    return { t, index, style, visible, front: index === 0 };
+  });
+
   return createPortal(
-    <div className="ui-toaster" role="status" aria-live="polite">
-      {items.map((t) => (
-        <div key={t.id} className={cx('ui-toast', `ui-toast--${t.tone}`)}>
-          <span>{t.message}</span>
-          {t.action && (
-            <button type="button" className="ui-toast__action" onClick={t.action.run}>
-              {t.action.label}
-            </button>
-          )}
-        </div>
+    <div
+      className={cx('ui-toaster', expanded && 'is-expanded')}
+      role="status"
+      aria-live="polite"
+      onMouseEnter={() => {
+        clearTimeout(collapseTimer.current);
+        setHovered(true);
+      }}
+      onMouseLeave={() => {
+        // A dismissed toast reflows the stack under the pointer; give it a
+        // moment to land before folding the deck away.
+        clearTimeout(collapseTimer.current);
+        collapseTimer.current = setTimeout(() => setHovered(false), 300);
+      }}
+      onFocus={() => setFocused(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(false);
+      }}
+    >
+      {layout.map(({ t, style, visible, front }) => (
+        <ToastView
+          key={t.id}
+          item={t}
+          style={style}
+          inert={!visible && !t.leaving}
+          contentHidden={!expanded && !front}
+          onMeasure={measure}
+        />
       ))}
+      {expanded && live.length > 1 && (
+        <button
+          type="button"
+          className="ui-toaster__clear"
+          style={{ bottom: stackHeight }}
+          onClick={() => live.forEach((t) => dismissToast(t.id))}
+        >
+          Clear all
+        </button>
+      )}
     </div>,
     document.body,
+  );
+}
+
+function ToastView({
+  item,
+  style,
+  inert,
+  contentHidden,
+  onMeasure,
+}: {
+  item: ToastItem;
+  style: CSSProperties;
+  inert: boolean;
+  contentHidden: boolean;
+  onMeasure: (id: number, height: number) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  // Measured once, while it's the front toast at its natural height.
+  useLayoutEffect(() => {
+    if (ref.current) onMeasure(item.id, ref.current.offsetHeight);
+  }, [item.id, onMeasure]);
+  return (
+    <div
+      ref={ref}
+      className={cx('ui-toast', `ui-toast--${item.tone}`, item.leaving && 'is-leaving', contentHidden && 'is-behind')}
+      style={style}
+      inert={inert}
+    >
+      <span className="ui-toast__message">{item.message}</span>
+      {item.action && (
+        <button
+          type="button"
+          className="ui-toast__action"
+          onClick={() => {
+            if (item.leaving) return;
+            item.action?.run();
+            dismissToast(item.id);
+          }}
+        >
+          {item.action.label}
+        </button>
+      )}
+      <button type="button" className="ui-toast__close" aria-label="Dismiss" onClick={() => dismissToast(item.id)}>
+        ×
+      </button>
+    </div>
   );
 }
 

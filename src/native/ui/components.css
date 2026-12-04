@@ -520,49 +520,145 @@
 
 /* Toasts ------------------------------------------------------------------- */
 
+/*
+ * A deck: every toast is pinned to the bottom of a zero-height anchor and
+ * moved into place with --toast-y / --toast-scale (set inline by Toaster).
+ * Collapsed, older toasts tuck behind the newest; .is-expanded fans them out.
+ */
 .ui-toaster {
   position: fixed;
   bottom: 16px;
   left: 50%;
+  width: min(440px, calc(100vw - 32px));
+  height: 0;
   transform: translateX(-50%);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
   z-index: 200;
   pointer-events: none;
 }
 .ui-toast {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  box-sizing: border-box;
   pointer-events: auto;
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 8px 14px;
-  border-radius: 999px;
+  padding: 9px 10px 9px 14px;
+  border-radius: 12px;
   background: rgba(30, 30, 34, 0.92);
   color: #f2f2f5;
   font-size: var(--text-sm);
   box-shadow: var(--shadow-popover);
   -webkit-backdrop-filter: blur(20px);
   backdrop-filter: blur(20px);
-  animation: ui-toast-in 220ms var(--ease);
-  max-width: 560px;
+  overflow: hidden;
+  transform-origin: 50% 100%;
+  transform: translateY(var(--toast-y, 0)) scale(var(--toast-scale, 1));
+  transition:
+    transform 320ms var(--ease),
+    opacity var(--dur) var(--ease),
+    height 320ms var(--ease),
+    translate var(--dur-pane) var(--ease);
+}
+@starting-style {
+  .ui-toast {
+    opacity: 0;
+    translate: 0 16px;
+  }
+}
+.ui-toast.is-leaving {
+  translate: 0 8px;
+  transition:
+    opacity 200ms var(--ease-exit),
+    translate 200ms var(--ease-exit);
+}
+/* Bridge the gaps so moving between fanned-out toasts doesn't collapse the deck. */
+.ui-toaster.is-expanded .ui-toast {
+  overflow: visible;
+}
+.ui-toaster.is-expanded .ui-toast::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 9px;
+}
+.ui-toast > * {
+  transition: opacity var(--dur) var(--ease);
+}
+.ui-toast.is-behind > * {
+  opacity: 0;
 }
 .ui-toast--error {
   background: rgba(142, 27, 18, 0.95);
 }
+.ui-toast__message {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .ui-toast__action {
+  flex: none;
   border: 0;
   background: transparent;
   color: #9cc3ff;
   font-weight: 600;
   padding: 0;
 }
-@keyframes ui-toast-in {
-  from {
-    transform: translateY(8px);
-    opacity: 0;
-  }
+.ui-toast__close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(242, 242, 245, 0.6);
+  font-size: 15px;
+  line-height: 1;
+  padding: 0;
+  opacity: 0;
+  transition:
+    opacity var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
+}
+.ui-toast:hover .ui-toast__close,
+.ui-toast__close:focus-visible {
+  opacity: 1;
+}
+.ui-toast__close:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #f2f2f5;
+}
+.ui-toaster__clear {
+  position: absolute;
+  right: 0;
+  pointer-events: auto;
+  border: 0;
+  border-radius: 999px;
+  margin-bottom: 8px;
+  padding: 3px 10px;
+  background: rgba(30, 30, 34, 0.92);
+  color: #f2f2f5;
+  font-size: var(--text-xs, 11px);
+  font-weight: 600;
+  box-shadow: var(--shadow-popover);
+  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
+  animation: ui-fade var(--dur) var(--ease);
+}
+/* Keep the pointer "inside" while crossing from the stack to Clear all. */
+.ui-toaster__clear::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 9px;
 }
 
 /* Accessibility ------------------------------------------------------------ */
@@ -589,8 +685,9 @@
     transition-duration: var(--dur-exit) !important;
   }
   .ui-toast {
-    animation-name: ui-fade;
-    animation-duration: var(--dur) !important;
+    translate: none !important;
+    transition-duration: var(--dur) !important;
+    transition-property: opacity !important;
   }
 }
 @keyframes ui-pulse {
@@ -605,7 +702,8 @@
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
-  .ui-toast {
+  .ui-toast,
+  .ui-toaster__clear {
     background: rgb(30, 30, 34);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;

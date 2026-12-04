@@ -220,4 +220,44 @@ test.describe('behaviour', () => {
     );
     await expect(page.getByRole('status')).toContainText('Pipeline Failed — frontend/web-app (main)');
   });
+
+  test('a burst of notifications stacks and fans out on hover', async ({ page }) => {
+    await page.goto('/inbox/review');
+    await page.waitForTimeout(500);
+    await page.evaluate(() => {
+      const emit = (window as unknown as { __TAURI_MOCK_EMIT__: (e: string, p: unknown) => void }).__TAURI_MOCK_EMIT__;
+      for (let i = 1; i <= 6; i++) {
+        emit('notification:pipeline-changed', {
+          projectName: 'frontend/web-app', oldStatus: 'running', newStatus: 'failed', refName: `branch-${i}`,
+          webUrl: '', instanceId: 1, projectId: 10, pipelineId: 3000 + i,
+        });
+      }
+    });
+    const toaster = page.locator('.ui-toaster');
+    const toasts = toaster.locator('.ui-toast');
+    await expect(toasts).toHaveCount(6);
+
+    // Collapsed: one deck, the newest in front, older ones tucked behind it.
+    const front = toasts.filter({ hasText: 'branch-6' });
+    const oldest = toasts.filter({ hasText: 'branch-1' });
+    await expect(front).toHaveCSS('opacity', '1');
+    await expect(oldest).toHaveCSS('opacity', '0');
+    const frontBox = (await front.boundingBox())!;
+    const behindBox = (await toasts.filter({ hasText: 'branch-5' }).boundingBox())!;
+    expect(Math.abs(frontBox.y - behindBox.y)).toBeLessThan(20);
+
+    // Hover: every toast is readable on its own row, and timers hold.
+    await front.hover();
+    await expect(toaster).toHaveClass(/is-expanded/);
+    await expect(oldest).toHaveCSS('opacity', '1');
+    await expect.poll(async () => (await toasts.filter({ hasText: 'branch-5' }).boundingBox())!.y).toBeLessThan(frontBox.y - 20);
+    await page.waitForTimeout(6500);
+    await expect(toasts).toHaveCount(6);
+
+    // Dismiss one, then clear the rest.
+    await toasts.filter({ hasText: 'branch-3' }).getByRole('button', { name: 'Dismiss' }).click();
+    await expect(toasts).toHaveCount(5);
+    await page.getByRole('button', { name: 'Clear all' }).click();
+    await expect(toasts).toHaveCount(0);
+  });
 });
