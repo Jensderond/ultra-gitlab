@@ -12,6 +12,7 @@ import { setActiveInstanceId, useActiveInstance, useMyMRs, usePipelineProjects, 
 import type { MergeRequest, PipelineProject } from '../../api/types';
 import { cx, Spinner, StatusIcon, toast } from '../../ui/components';
 import { GearIcon, InboxIcon, KeyboardIcon, PersonIcon, PlusIcon, RefreshIcon } from '../../ui/icons';
+import { releaseListOrder } from '../inbox/model';
 import { openShortcuts } from '../shortcuts/ShortcutsSheet';
 import { openGitLabLink } from './jump';
 import { parseGitLabUrl, rank, tokenize, type Field, type GitLabLink } from './rank';
@@ -99,6 +100,7 @@ const projectFields = (p: PipelineProject): Field[] => [
 ];
 
 async function refresh() {
+  releaseListOrder();
   try {
     await syncAndRefresh();
   } catch (e) {

@@ -4,7 +4,7 @@
  * `?client=`; list preferences persist in localStorage.
  */
 
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MergeRequest } from '../../api/types';
 import { HomeLayout } from '../../app/home/HomeLayout';
 import { useKeys } from '../../app/keys';
@@ -22,18 +22,24 @@ import {
   startReview,
 } from './actions';
 import {
+  applyListOrder,
   buildGroups,
   clientKey,
   collapseId,
   clientLabel,
   host,
   isDraft,
+  listOrderKey,
   matchesSearch,
+  saveListOrder,
+  savedListOrder,
   setListPrefs,
   useCollapsed,
   useInboxData,
+  useListOrderEpoch,
   useListPrefs,
   viewDef,
+  type ListOrder,
 } from './model';
 import { MRList } from './MRList';
 import { Preview } from './Preview';
@@ -64,21 +70,55 @@ export function InboxScreen({ view, selectedMrId }: { view: string; selectedMrId
   );
   const merged = useMemo(() => (def.id === 'mine' ? data.merged.filter(keep) : []), [def.id, data.merged, keep]);
   const collapsed = useCollapsed();
-  const groups = useMemo(
-    () =>
-      buildGroups(items, merged, prefs).map((g) =>
-        g.title && collapsed.has(collapseId(prefs.group, g)) ? { ...g, collapsed: true } : g,
-      ),
-    [items, merged, prefs, collapsed],
-  );
+
+  // Coming back from a review, rows and groups stay where they were instead
+  // of re-sorting (see ListOrder). Changing view, Group or Sort, or a manual
+  // refresh, lets the list sort afresh.
+  const orderKey = listOrderKey(def.id, prefs);
+  const [kept, setKept] = useState(() => savedListOrder(orderKey));
+  const epoch = useListOrderEpoch();
+  const [seenEpoch, setSeenEpoch] = useState(epoch);
+  if (epoch !== seenEpoch) {
+    setSeenEpoch(epoch);
+    setKept(null);
+  } else if (kept && kept.key !== orderKey) {
+    setKept(null);
+  }
+  const order = kept?.key === orderKey ? kept : null;
+
+  const groups = useMemo(() => {
+    const natural = buildGroups(items, merged, prefs);
+    return (order ? applyListOrder(natural, order) : natural).map((g) =>
+      g.title && collapsed.has(collapseId(prefs.group, g)) ? { ...g, collapsed: true } : g,
+    );
+  }, [items, merged, prefs, collapsed, order]);
   // Rows the user can see and step through; collapsed groups are skipped.
   const flat = useMemo(() => groups.flatMap((g) => (g.collapsed ? [] : g.items)), [groups]);
+
+  // Remember the order on screen, to keep it when we come back.
+  const onScreen = useRef<Omit<ListOrder, 'at'> | null>(null);
+  useEffect(() => {
+    onScreen.current = {
+      key: orderKey,
+      groups: groups.map((g) => g.key),
+      items: groups.flatMap((g) => g.items.map((m) => m.id)),
+      visible: flat.map((m) => m.id),
+    };
+  }, [groups, flat, orderKey]);
+  useEffect(
+    () => () => {
+      if (onScreen.current) saveListOrder({ ...onScreen.current, at: Date.now() });
+    },
+    [],
+  );
 
   /* Selection ------------------------------------------------------------ */
 
   const select = useCallback((id: number | null) => setSearchParams({ mr: id }), []);
   const cleared = useRef(false);
-  const previousIds = useRef<number[]>([]);
+  // Seeded from the kept order, so an MR approved in its review moves the
+  // selection to its neighbour on the way back.
+  const previousIds = useRef<number[]>(kept?.visible ?? []);
   useEffect(() => {
     cleared.current = false;
   }, [def.id]);

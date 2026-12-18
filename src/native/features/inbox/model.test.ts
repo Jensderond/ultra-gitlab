@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { MergeRequest } from '../../api/types';
-import { buildGroups, clientKey, clientLabel, clientName, projectTitle } from './model';
+import { applyListOrder, buildGroups, clientKey, clientLabel, clientName, projectTitle } from './model';
 
 /** `projectName` is the bare path until the backend caches the project, then GitLab's display name. */
 const mr = (path: string, displayName?: string, id = 1) =>
@@ -62,5 +62,36 @@ describe('buildGroups', () => {
     const groups = buildGroups([disc, site, utrecht], [], { group: 'client', sort: 'oldest' });
     expect(groups.map((g) => g.title)).toEqual(['Gemeente Utrecht', 'Normec']);
     expect(groups[1]).toMatchObject({ detail: '2 projects', showProject: true });
+  });
+});
+
+describe('applyListOrder', () => {
+  const at = (path: string, id: number, updatedAt: number) => ({ ...mr(path, undefined, id), updatedAt });
+  const ids = (groups: ReturnType<typeof buildGroups>) => groups.map((g) => [g.key, g.items.map((m) => m.id)]);
+  const prefs = { group: 'project', sort: 'updated' } as const;
+
+  // As seen before opening a review: a (3, 1) above b (2).
+  const before = buildGroups([at('x/a', 1, 10), at('x/a', 3, 30), at('x/b', 2, 20)], [], prefs);
+  const order = { groups: before.map((g) => g.key), items: before.flatMap((g) => g.items.map((m) => m.id)) };
+
+  it('keeps groups in place when their newest MR leaves', () => {
+    // Approving !3 removes it; a fresh sort would put b above a.
+    const after = buildGroups([at('x/a', 1, 10), at('x/b', 2, 20)], [], prefs);
+    expect(ids(after)).toEqual([['x/b', [2]], ['x/a', [1]]]);
+    expect(ids(applyListOrder(after, order))).toEqual([['x/a', [1]], ['x/b', [2]]]);
+  });
+
+  it('keeps a row in place when the review bumps its updatedAt', () => {
+    const after = buildGroups([at('x/a', 1, 99), at('x/a', 3, 30), at('x/b', 2, 20)], [], prefs);
+    expect(ids(applyListOrder(after, order))).toEqual([['x/a', [3, 1]], ['x/b', [2]]]);
+  });
+
+  it('slots new rows and groups in at their sorted place', () => {
+    const after = buildGroups(
+      [at('x/a', 1, 10), at('x/a', 3, 30), at('x/b', 2, 20), at('x/a', 4, 40), at('x/c', 5, 50)],
+      [],
+      prefs,
+    );
+    expect(ids(applyListOrder(after, order))).toEqual([['x/c', [5]], ['x/a', [4, 3, 1]], ['x/b', [2]]]);
   });
 });

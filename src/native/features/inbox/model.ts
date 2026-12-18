@@ -439,6 +439,98 @@ export function buildGroups(
 }
 
 /* ------------------------------------------------------------------------ */
+/* Kept order                                                               */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * The list as the user last saw it. Opening a review unmounts the inbox, and
+ * the review itself changes the list (the MR leaves the view, GitLab bumps
+ * its `updatedAt`, a sync lands), so a fresh sort on the way back shuffles
+ * rows and groups. Instead the inbox keeps this order, like Mail: rows that
+ * leave disappear, new rows slot in at their sorted place, nothing else
+ * moves. It re-sorts when you change view, Group or Sort, refresh, or come
+ * back after a long time away.
+ */
+export interface ListOrder {
+  /** View, Group and Sort the order was taken under (see `listOrderKey`). */
+  key: string;
+  groups: string[];
+  /** Every row in list order, collapsed groups included. */
+  items: number[];
+  /** Visible rows (collapsed groups skipped): where the selection was. */
+  visible: number[];
+  at: number;
+}
+
+export const listOrderKey = (view: ViewId, { group, sort }: Pick<ListPrefs, 'group' | 'sort'>) =>
+  `${view}|${group}|${sort}`;
+
+/** Past this, coming back to the inbox sorts afresh. */
+const KEEP_ORDER_MS = 30 * 60_000;
+let savedOrder: ListOrder | null = null;
+let orderEpoch = 0;
+const orderListeners = new Set<() => void>();
+
+export function saveListOrder(order: ListOrder) {
+  savedOrder = order;
+}
+
+/** The saved order for `key`, if it is recent enough to come back to. */
+export function savedListOrder(key: string, now = Date.now()): ListOrder | null {
+  return savedOrder && savedOrder.key === key && now - savedOrder.at < KEEP_ORDER_MS ? savedOrder : null;
+}
+
+/** Drop the kept order (a manual refresh): the list sorts afresh. */
+export function releaseListOrder() {
+  savedOrder = null;
+  orderEpoch++;
+  orderListeners.forEach((l) => l());
+}
+
+/** Bumps on every `releaseListOrder`. */
+export function useListOrderEpoch(): number {
+  return useSyncExternalStore(
+    (l) => {
+      orderListeners.add(l);
+      return () => orderListeners.delete(l);
+    },
+    () => orderEpoch,
+  );
+}
+
+/**
+ * `natural` in `previous`'s order. Entries `previous` doesn't know keep their
+ * natural place: just before the next known entry that follows them.
+ */
+function keepRelativeOrder<T, K>(natural: readonly T[], idOf: (t: T) => K, previous: readonly K[]): T[] {
+  const rank = new Map(previous.map((k, i) => [k, i] as const));
+  const ranks = new Array<number>(natural.length);
+  let next = previous.length;
+  for (let i = natural.length - 1; i >= 0; i--) {
+    const r = rank.get(idOf(natural[i]));
+    if (r === undefined) ranks[i] = next - 0.5;
+    else ranks[i] = next = r;
+  }
+  return natural
+    .map((t, i) => ({ t, r: ranks[i], i }))
+    .sort((a, b) => a.r - b.r || a.i - b.i)
+    .map((x) => x.t);
+}
+
+/** Lay `groups` out in a kept order; "Merged recently" stays last. */
+export function applyListOrder(groups: MRGroup[], order: Pick<ListOrder, 'groups' | 'items'>): MRGroup[] {
+  const live = groups.filter((g) => !g.merged);
+  const merged = groups.filter((g) => g.merged);
+  return [
+    ...keepRelativeOrder(live, (g) => g.key, order.groups).map((g) => ({
+      ...g,
+      items: keepRelativeOrder(g.items, (m) => m.id, order.items),
+    })),
+    ...merged,
+  ];
+}
+
+/* ------------------------------------------------------------------------ */
 /* Snooze                                                                   */
 /* ------------------------------------------------------------------------ */
 

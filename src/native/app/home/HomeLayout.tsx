@@ -8,6 +8,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { onSyncProgress, syncAndRefresh } from '../../api/events';
 import { setActiveInstanceId, useActiveInstance, useAvatars } from '../../data/hooks';
+import { releaseListOrder } from '../../features/inbox/model';
 import { SearchJump } from '../../features/palette/SearchJump';
 import {
   Avatar,
@@ -28,6 +29,8 @@ export type HomeSection = 'mrs' | 'pipelines';
 
 /** Kick a background sync and refresh what's on screen. Shared with ⌘R. */
 export async function refreshAll() {
+  // A manual refresh also re-sorts the inbox list (it keeps its order otherwise).
+  releaseListOrder();
   try {
     await syncAndRefresh();
   } catch (e) {

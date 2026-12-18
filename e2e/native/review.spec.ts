@@ -688,3 +688,41 @@ for (const scheme of ['light', 'dark'] as const) {
     });
   });
 }
+
+test('the inbox keeps its order after approving from a review', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installReviewMocks(page, { settings: { diffViewMode: 'unified' } });
+  await page.addInitScript(() => {
+    localStorage.setItem('ug.inbox.prefs', JSON.stringify({ group: 'project', sort: 'updated', hideDrafts: false }));
+    // !101 is the newest MR, so its project leads the list until it's approved.
+    const w = window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } };
+    const base = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+      const res = await base(cmd, args);
+      if (cmd !== 'get_merge_requests' || !Array.isArray(res)) return res;
+      return res.map((m: { id: number }) => (m.id === 101 ? { ...m, updatedAt: Math.floor(Date.now() / 1000) } : m));
+    };
+  });
+  const order = () =>
+    page.locator('.inbox-group__title, .inbox-row').evaluateAll((els) =>
+      els.map((el) => (el.id ? el.id.replace('inbox-row-', '') : el.textContent?.trim())),
+    );
+
+  await page.goto('/inbox/review?mr=101');
+  await expect(page.locator('#inbox-row-101')).toHaveClass(/is-selected/);
+  const before = await order();
+  const next = before[before.indexOf('101') + 1];
+
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/\/review\/101/);
+  await expect(page.locator('.rv-file').first()).toBeVisible();
+  await page.keyboard.press('ControlOrMeta+Shift+Enter');
+  await expect(page.getByRole('dialog').getByRole('radio', { name: /Approve/ })).toHaveAttribute('aria-checked', 'true');
+  await page.keyboard.press('ControlOrMeta+Enter');
+
+  await expect(page).toHaveURL(/\/inbox\/review/);
+  await expect(page.locator('#inbox-row-101')).toHaveCount(0);
+  expect(await order()).toEqual(before.filter((x) => x !== '101'));
+  // The selection moves on to the neighbour, like approving from the list.
+  await expect(page.locator(`#inbox-row-${next}`)).toHaveClass(/is-selected/);
+});
