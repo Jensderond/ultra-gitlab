@@ -154,7 +154,7 @@ pub async fn retry_failed_actions(
         JOIN merge_requests mr ON sq.mr_id = mr.id
         JOIN gitlab_instances gi ON mr.instance_id = gi.id
         WHERE sq.status = 'failed' AND sq.retry_count < ?
-        ORDER BY sq.created_at ASC
+        ORDER BY sq.created_at ASC, sq.id ASC
         "#,
     )
     .bind(crate::models::sync_action::SyncAction::MAX_RETRIES)
@@ -268,7 +268,11 @@ pub async fn retry_failed_actions(
                 continue;
             }
 
-            let result = sync_processor::process_action(&client, pool.inner(), action).await;
+            let Some(result) =
+                sync_processor::process_action(&client, pool.inner(), action.id).await
+            else {
+                continue; // Overtaken by a newer action or a delete
+            };
 
             // Check for auth expiry
             if let Some(ref error) = result.error {

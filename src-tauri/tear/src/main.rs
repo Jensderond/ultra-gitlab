@@ -1,8 +1,13 @@
 //! The action queue: real commands, SQLite and sync engine against a stub GitLab.
 //!
-//! No reference model. Once nothing is left in the queue, GitLab must agree
-//! with what the app shows. The bugs found so far are marked known: runs pass
-//! and list them, `--masks run` fails on them.
+//! No reference model. Once nothing is left to send, GitLab must agree with
+//! what the app shows. An action that failed may only be retried as long as
+//! nothing newer replaced it, and a comment that was just posted can be edited
+//! and deleted like any other.
+//!
+//! Out of reach here: commands issued while a request is in flight, and
+//! fetching comments back. Those have unit tests in `commands/comments.rs` and
+//! `sync_engine.rs`.
 //!
 //! macOS only, like the app: `tear test src-tauri/tear/Cargo.toml --runs 50`.
 
@@ -34,7 +39,7 @@ enum Action {
     /// Add a comment; it stays "local" until the next full sync fetches it back.
     Add,
     /// Edit / delete the newest local comment.
-    EditLocal,
+    EditLocal(String),
     DeleteLocal,
     /// The next sync's push.
     Push,
@@ -48,6 +53,7 @@ struct GitLab {
     approved: bool,
     /// `(id, body)`
     notes: Vec<(i64, String)>,
+    last_note: i64,
     calls: Vec<String>,
 }
 
@@ -59,35 +65,62 @@ fn serve_gitlab(server: Arc<tiny_http::Server>, state: Arc<Mutex<GitLab>>) {
         let url = req.url().to_owned();
         let mut g = state.lock().unwrap();
         let tail = url.rsplit('/').next().unwrap_or("").to_owned();
+        let mut reply = json!({});
         let status = if std::mem::take(&mut g.blip) || g.down {
             500
         } else {
             match (req.method().as_str(), tail.as_str()) {
-                ("POST", "approve") => g.approved = true,
-                ("POST", "unapprove") => g.approved = false,
-                ("PUT", "thread") => g.resolved = body["resolved"] == true,
-                ("PUT", id) => {
-                    let id: i64 = id.parse().unwrap();
-                    let text = body["body"].as_str().unwrap().to_owned();
-                    g.notes.iter_mut().filter(|n| n.0 == id).for_each(|n| n.1 = text.clone());
+                // Like GitLab: approving or unapproving twice is an error.
+                ("POST", "approve") if g.approved => 401,
+                ("POST", "unapprove") if !g.approved => 404,
+                ("POST", "approve" | "unapprove") => {
+                    g.approved = tail == "approve";
+                    200
                 }
-                ("POST", _) => {
-                    let id = NOTE + g.notes.len() as i64;
-                    g.notes.push((id, body["body"].as_str().unwrap_or("?").to_owned()));
+                ("GET", "approvals") => {
+                    reply = json!({
+                        "approved": g.approved, "approvals_required": 0, "approvals_left": 0,
+                        "approved_by": [], "user_has_approved": g.approved,
+                    });
+                    200
+                }
+                ("PUT", "thread") => {
+                    g.resolved = body["resolved"] == true;
+                    200
+                }
+                ("POST", "notes") => {
+                    g.last_note += 1;
+                    let id = g.last_note;
+                    g.notes.push((id, body["body"].as_str().unwrap().to_owned()));
+                    reply = json!({
+                        "id": id, "body": body["body"],
+                        "author": { "id": 1, "username": "me", "name": "me" },
+                        "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                        "system": false, "resolvable": false,
+                    });
+                    200
+                }
+                (method @ ("PUT" | "DELETE"), id) => {
+                    let id: i64 = id.parse().unwrap();
+                    match g.notes.iter().position(|n| n.0 == id) {
+                        Some(i) if method == "PUT" => {
+                            g.notes[i].1 = body["body"].as_str().unwrap().to_owned();
+                            200
+                        }
+                        Some(i) => {
+                            g.notes.remove(i);
+                            204
+                        }
+                        None => 404,
+                    }
                 }
                 (m, _) => panic!("unexpected {m} {url}"),
             }
-            200
         };
         let call = format!("{} {tail} {status}", req.method());
         g.calls.push(call);
-        let note = json!({
-            "id": 1, "body": "", "author": { "id": 1, "username": "me", "name": "me" },
-            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
-            "system": false, "resolvable": false,
-        });
         drop(g);
-        let _ = req.respond(tiny_http::Response::from_string(note.to_string()).with_status_code(status));
+        let _ = req.respond(tiny_http::Response::from_string(reply.to_string()).with_status_code(status));
     }
 }
 
@@ -126,6 +159,7 @@ impl App {
         let url = format!("http://{}", server.server_addr());
         let gitlab = Arc::new(Mutex::new(GitLab {
             notes: vec![(NOTE, "first".into())],
+            last_note: NOTE,
             ..Default::default()
         }));
         std::thread::spawn({
@@ -188,8 +222,8 @@ impl App {
                     let i = json!({ "mrId": 1, "body": format!("new{added}") });
                     comments::add_comment(p, h, serde_json::from_value(i).unwrap()).await.unwrap();
                 }
-                Action::EditLocal => {
-                    let i = json!({ "mrId": 1, "commentId": local, "body": "edited" });
+                Action::EditLocal(body) => {
+                    let i = json!({ "mrId": 1, "commentId": local, "body": body });
                     comments::edit_comment(p, h, serde_json::from_value(i).unwrap()).await.unwrap()
                 }
                 Action::DeleteLocal => {
@@ -212,7 +246,7 @@ impl App {
     fn snap(&self) -> Snap {
         self.rt.block_on(async {
             let queue: Vec<(String, String)> =
-                sqlx::query_as("SELECT action_type, status FROM sync_queue WHERE status != 'synced' ORDER BY id")
+                sqlx::query_as("SELECT action_type, status FROM sync_queue WHERE status NOT IN ('synced', 'discarded') ORDER BY id")
                     .fetch_all(&self.pool).await.unwrap();
             let shown: Vec<(String, bool)> =
                 sqlx::query_as("SELECT body, resolved FROM comments ORDER BY body").fetch_all(&self.pool).await.unwrap();
@@ -238,6 +272,7 @@ impl App {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Snap {
+    /// What may still be sent.
     queue: Vec<(String, String)>,
     locals: i64,
     app: Value,
@@ -280,8 +315,6 @@ struct Queue {
     id: &'static str,
     locals: bool,
     spaced: bool,
-    /// Filed under this name until it is fixed.
-    known: &'static str,
 }
 impl Test for Queue {
     type State = ();
@@ -314,7 +347,8 @@ impl Test for Queue {
         if self.locals {
             out.push(x(Action::Add).weight(2));
             if snap.locals > 0 {
-                out.extend([x(Action::EditLocal), x(Action::DeleteLocal)]);
+                out.extend(["x", "y"].map(|body| x(Action::EditLocal(body.into()))));
+                out.push(x(Action::DeleteLocal));
             }
         } else {
             out.extend([true, false].map(|on| x(Action::Resolve(on)).weight(2)));
@@ -334,9 +368,11 @@ impl Test for Queue {
         }
         for field in ["comments", "resolved", "approved"] {
             if snap.app[field] != snap.gitlab[field] {
-                let mut bug = Failure::known_bug(self.known);
-                bug.message = format!("{field}: the app shows {}, GitLab has {}", snap.app[field], snap.gitlab[field]);
-                return Err(bug);
+                return Err(Failure::mismatch(
+                    format!("gitlab-agrees-on-{field}"),
+                    &snap.app[field],
+                    &snap.gitlab[field],
+                ));
             }
         }
         Ok(())
@@ -345,12 +381,10 @@ impl Test for Queue {
 
 fn main() {
     let tests: Vec<Box<dyn tear_host::ErasedTest>> = vec![
-        // flush_actions_by_types groups by type, then sorts on whole seconds.
-        Box::new(Queue { id: "queue-same-second", locals: false, spaced: false, known: "same-second-order" }),
-        // A failed action is retried after a newer one for the same thing went through.
-        Box::new(Queue { id: "queue-spaced", locals: false, spaced: true, known: "stale-retry-wins" }),
-        // edit_comment / delete_comment only look for `pending` creates.
-        Box::new(Queue { id: "local-comments", locals: true, spaced: true, known: "posted-local-comment-ignored" }),
+        // Everything within a second or so: queue timestamps are whole seconds.
+        Box::new(Queue { id: "queue-same-second", locals: false, spaced: false }),
+        Box::new(Queue { id: "queue-spaced", locals: false, spaced: true }),
+        Box::new(Queue { id: "local-comments", locals: true, spaced: true }),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("tear host: {err}");

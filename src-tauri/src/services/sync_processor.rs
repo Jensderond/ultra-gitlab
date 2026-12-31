@@ -140,10 +140,12 @@ fn now() -> i64 {
 /// # Arguments
 /// * `client` - GitLab API client
 /// * `pool` - Database connection pool
-/// * `action` - The action to process
+/// * `action_id` - The pending action to process
 ///
 /// # Returns
-/// ProcessResult with success status, error details, and discard status
+/// ProcessResult with success status, error details, and discard status, or
+/// `None` when there is nothing to report: the action was overtaken by a newer
+/// one for the same thing, or its comment was deleted
 ///
 /// # Conflict Handling
 ///
@@ -154,38 +156,62 @@ fn now() -> i64 {
 pub async fn process_action(
     client: &GitLabClient,
     pool: &DbPool,
-    action: &SyncAction,
-) -> ProcessResult {
-    let start = now();
-
-    // Mark as syncing
-    if let Err(e) = sync_queue::mark_syncing(pool, action.id).await {
-        return ProcessResult {
-            action: action.clone(),
-            success: false,
-            error: Some(format!("Failed to mark as syncing: {}", e)),
-            duration_ms: now() - start,
-            discarded: false,
-        };
+    action_id: i64,
+) -> Option<ProcessResult> {
+    if let Err(e) = sync_queue::drop_obsolete_actions(pool).await {
+        log::warn!("Failed to drop obsolete actions: {}", e);
+        return None; // Still pending: better late than undoing something newer
     }
 
-    // Execute the action
+    // Mark as syncing
+    let action = match sync_queue::claim_action(pool, action_id).await {
+        Ok(action) => action?,
+        Err(e) => {
+            log::warn!("Failed to mark action {} as syncing: {}", action_id, e);
+            return None; // Still pending
+        }
+    };
+
+    let result = send_action(client, pool, &action).await;
+
+    // Something newer may have come in while this one was failing
+    if !result.success
+        && sync_queue::drop_obsolete_actions(pool).await.is_ok()
+        && matches!(sync_queue::action_exists(pool, action_id).await, Ok(false))
+    {
+        return None;
+    }
+
+    Some(result)
+}
+
+/// Send a claimed action to GitLab and record the outcome.
+async fn send_action(client: &GitLabClient, pool: &DbPool, action: &SyncAction) -> ProcessResult {
+    let start = now();
+
+    // Execute the action. Creating a comment gives the id of the new note.
     let result = match action.action_type_enum() {
-        ActionType::Approve => process_approval(client, action).await,
+        ActionType::Approve => process_approval(client, action).await.map(|()| None),
         ActionType::Comment => process_comment(client, action).await,
         ActionType::Reply => process_reply(client, action).await,
-        ActionType::Resolve => process_resolve(client, action, true).await,
-        ActionType::Unresolve => process_resolve(client, action, false).await,
-        ActionType::DeleteComment => process_delete_comment(client, action).await,
-        ActionType::EditComment => process_edit_comment(client, action).await,
+        ActionType::Resolve => process_resolve(client, action, true).await.map(|()| None),
+        ActionType::Unresolve => process_resolve(client, action, false).await.map(|()| None),
+        ActionType::DeleteComment => process_delete_comment(client, action).await.map(|()| None),
+        ActionType::EditComment => process_edit_comment(client, action).await.map(|()| None),
     };
 
     let duration_ms = now() - start;
 
     match result {
-        Ok(()) => {
+        Ok(note_id) => {
             // Mark as synced
-            if let Err(e) = sync_queue::mark_synced(pool, action.id).await {
+            let marked = match action.action_type_enum() {
+                ActionType::Comment | ActionType::Reply => {
+                    sync_queue::mark_create_synced(pool, action, note_id).await
+                }
+                _ => sync_queue::mark_synced(pool, action.id).await,
+            };
+            if let Err(e) = marked {
                 return ProcessResult {
                     action: action.clone(),
                     success: false,
@@ -278,20 +304,35 @@ struct ApprovalPayloadExt {
 /// Process an approval action (approve or unapprove).
 async fn process_approval(client: &GitLabClient, action: &SyncAction) -> Result<(), AppError> {
     let payload: ApprovalPayloadExt = serde_json::from_str(&action.payload)?;
+    let approve = payload.action.as_deref() != Some("unapprove");
 
-    if payload.action.as_deref() == Some("unapprove") {
-        client
-            .unapprove_merge_request(payload.project_id, payload.mr_iid)
-            .await
-    } else {
+    let result = if approve {
         client
             .approve_merge_request(payload.project_id, payload.mr_iid)
             .await
+    } else {
+        client
+            .unapprove_merge_request(payload.project_id, payload.mr_iid)
+            .await
+    };
+
+    // GitLab answers 401 when you already approved and 404 when you hadn't,
+    // which happens when the opposite action in between was dropped as obsolete.
+    if let Err(AppError::GitLabApi { status_code: Some(401 | 404), .. }) = &result {
+        let approvals = client.get_mr_approvals(payload.project_id, payload.mr_iid).await;
+        if approvals.is_ok_and(|a| a.user_has_approved == Some(approve)) {
+            return Ok(());
+        }
     }
+
+    result
 }
 
-/// Process a comment action (general or inline).
-async fn process_comment(client: &GitLabClient, action: &SyncAction) -> Result<(), AppError> {
+/// Process a comment action (general or inline). Returns the id of the created note.
+async fn process_comment(
+    client: &GitLabClient,
+    action: &SyncAction,
+) -> Result<Option<i64>, AppError> {
     // Try parsing as extended payload first (with SHA info for inline comments)
     let payload: CommentPayloadWithSha = serde_json::from_str(&action.payload)?;
 
@@ -310,7 +351,7 @@ async fn process_comment(client: &GitLabClient, action: &SyncAction) -> Result<(
             .as_ref()
             .ok_or_else(|| AppError::invalid_input("Inline comment requires start_sha"))?;
 
-        client
+        let discussion = client
             .add_inline_comment(
                 payload.project_id,
                 payload.mr_iid,
@@ -324,21 +365,24 @@ async fn process_comment(client: &GitLabClient, action: &SyncAction) -> Result<(
                 payload.line_range.as_ref(),
             )
             .await?;
+        Ok(discussion.notes.first().map(|note| note.id))
     } else {
         // General comment
-        client
+        let note = client
             .add_comment(payload.project_id, payload.mr_iid, &payload.body)
             .await?;
+        Ok(Some(note.id))
     }
-
-    Ok(())
 }
 
-/// Process a reply action.
-async fn process_reply(client: &GitLabClient, action: &SyncAction) -> Result<(), AppError> {
+/// Process a reply action. Returns the id of the created note.
+async fn process_reply(
+    client: &GitLabClient,
+    action: &SyncAction,
+) -> Result<Option<i64>, AppError> {
     let payload: ReplyPayload = serde_json::from_str(&action.payload)?;
 
-    client
+    let note = client
         .reply_to_discussion(
             payload.project_id,
             payload.mr_iid,
@@ -347,7 +391,7 @@ async fn process_reply(client: &GitLabClient, action: &SyncAction) -> Result<(),
         )
         .await?;
 
-    Ok(())
+    Ok(Some(note.id))
 }
 
 /// Process a resolve/unresolve action.
@@ -408,8 +452,7 @@ pub async fn process_pending_actions(
     let mut results = Vec::with_capacity(pending.len());
 
     for action in &pending {
-        let result = process_action(client, pool, action).await;
-        results.push(result);
+        results.extend(process_action(client, pool, action.id).await);
     }
 
     Ok(results)
@@ -432,19 +475,99 @@ pub async fn retry_failed_actions(
 
     for action in &retryable {
         // Reset to pending first
-        sync_queue::retry_action(pool, action.id).await?;
+        if let Err(e) = sync_queue::retry_action(pool, action.id).await {
+            log::warn!("Failed to reset action {} for retry: {}", action.id, e);
+            continue;
+        }
 
         // Then process
-        let result = process_action(client, pool, action).await;
-        results.push(result);
+        results.extend(process_action(client, pool, action.id).await);
     }
 
     Ok(results)
 }
 
+/// A GitLab that answers one request at a time, so tests can do things while a
+/// request is in flight.
+#[cfg(test)]
+pub(crate) mod test_gitlab {
+    use crate::db::pool::DbPool;
+    use crate::services::gitlab_client::{GitLabClient, GitLabClientConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    pub struct TestGitLab(TcpListener);
+
+    impl TestGitLab {
+        pub async fn start() -> (Self, GitLabClient) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = GitLabClient::new(GitLabClientConfig {
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                token: "t".to_string(),
+                timeout_secs: 5,
+            })
+            .unwrap();
+            (Self(listener), client)
+        }
+
+        /// Wait for a request; returns its raw text and where to reply.
+        pub async fn receive(&self) -> (String, TcpStream) {
+            let (mut stream, _) = self.0.accept().await.unwrap();
+            let mut raw = Vec::new();
+            loop {
+                let mut chunk = [0; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                raw.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                let length = head
+                    .lines()
+                    .find_map(|l| l.to_lowercase().strip_prefix("content-length: ")?.parse().ok())
+                    .unwrap_or(0);
+                if n == 0 || body.len() >= length {
+                    return (text, stream);
+                }
+            }
+        }
+
+        pub async fn reply(mut stream: TcpStream, status: u16, body: &str) {
+            let response = format!(
+                "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    }
+
+    pub fn note_json(id: i64) -> String {
+        serde_json::json!({
+            "id": id, "body": "", "author": { "id": 1, "username": "me", "name": "me" },
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            "system": false, "resolvable": true,
+        })
+        .to_string()
+    }
+
+    /// A database with MR 1 (project 1, iid 1) in it.
+    pub async fn db_with_mr() -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::initialize(&dir.path().join("test.db")).await.unwrap();
+        for sql in [
+            "INSERT INTO gitlab_instances (id, url, name, created_at) VALUES (1, 'https://gitlab.com', 'GitLab', 0)",
+            "INSERT INTO merge_requests (id, instance_id, iid, project_id, title, author_username, source_branch, target_branch, state, web_url, created_at, updated_at, cached_at)
+             VALUES (1, 1, 1, 1, 't', 'x', 'f', 'm', 'opened', 'u', 0, 0, 0)",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        (dir, pool)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_gitlab::{db_with_mr, note_json, TestGitLab};
     use super::*;
+    use crate::services::sync_queue::EnqueueInput;
     use crate::services::sync_queue::{ApprovalPayload, CommentPayload};
 
     #[test]
@@ -625,5 +748,83 @@ mod tests {
         assert!(!DiscardReason::MrNotFound.message().is_empty());
         assert!(!DiscardReason::MrNotActionable.message().is_empty());
         assert!(!DiscardReason::PositionInvalid.message().is_empty());
+    }
+
+    async fn enqueue(pool: &DbPool, action_type: ActionType, payload: serde_json::Value) -> i64 {
+        let input = EnqueueInput {
+            mr_id: 1,
+            action_type,
+            payload: payload.to_string(),
+            local_reference_id: None,
+        };
+        sync_queue::enqueue_action(pool, input).await.unwrap().id
+    }
+
+    #[tokio::test]
+    async fn test_failure_is_not_reported_once_overtaken() {
+        let (_dir, pool) = db_with_mr().await;
+        let (gitlab, client) = TestGitLab::start().await;
+        let thread = serde_json::json!({ "project_id": 1, "mr_iid": 1, "discussion_id": "d" });
+        let resolve = enqueue(&pool, ActionType::Resolve, thread.clone()).await;
+
+        // The thread is reopened while resolving it fails.
+        let (result, unresolve) = tokio::join!(process_action(&client, &pool, resolve), async {
+            let (_, stream) = gitlab.receive().await;
+            let unresolve = enqueue(&pool, ActionType::Unresolve, thread).await;
+            TestGitLab::reply(stream, 500, "{}").await;
+            unresolve
+        });
+        assert!(result.is_none(), "{result:?}");
+
+        let pending = sync_queue::get_pending_actions(&pool).await.unwrap();
+        assert_eq!(pending.iter().map(|a| a.id).collect::<Vec<_>>(), [unresolve]);
+    }
+
+    #[tokio::test]
+    async fn test_approving_twice_succeeds() {
+        // (what GitLab says about the user's approval, does the action succeed)
+        for (approved, success) in [(true, true), (false, false)] {
+            let (_dir, pool) = db_with_mr().await;
+            let (gitlab, client) = TestGitLab::start().await;
+            let ids = serde_json::json!({ "project_id": 1, "mr_iid": 1 });
+            let approve = enqueue(&pool, ActionType::Approve, ids).await;
+
+            let (result, ()) = tokio::join!(process_action(&client, &pool, approve), async {
+                let (_, stream) = gitlab.receive().await;
+                TestGitLab::reply(stream, 401, r#"{"message":"401 Unauthorized"}"#).await;
+                let (request, stream) = gitlab.receive().await;
+                assert!(request.starts_with("GET /api/v4/projects/1/merge_requests/1/approvals"));
+                let approvals = serde_json::json!({
+                    "approved": true, "approvals_required": 0, "approvals_left": 0,
+                    "approved_by": [], "user_has_approved": approved,
+                });
+                TestGitLab::reply(stream, 200, &approvals.to_string()).await;
+            });
+            assert_eq!(result.unwrap().success, success);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_inline_comment_remembers_its_note() {
+        let (_dir, pool) = db_with_mr().await;
+        let (gitlab, client) = TestGitLab::start().await;
+        let payload = serde_json::json!({
+            "project_id": 1, "mr_iid": 1, "body": "b", "file_path": "f", "new_line": 1,
+            "base_sha": "a", "head_sha": "b", "start_sha": "c",
+        });
+        let create = enqueue(&pool, ActionType::Comment, payload).await;
+
+        let (result, ()) = tokio::join!(process_action(&client, &pool, create), async {
+            let (_, stream) = gitlab.receive().await;
+            let discussion = format!(r#"{{"id":"d","notes":[{}]}}"#, note_json(500));
+            TestGitLab::reply(stream, 201, &discussion).await;
+        });
+        assert!(result.unwrap().success);
+
+        let note_id: i64 = sqlx::query_scalar("SELECT json_extract(payload, '$.note_id') FROM sync_queue")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(note_id, 500);
     }
 }

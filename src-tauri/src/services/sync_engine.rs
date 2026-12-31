@@ -2542,13 +2542,30 @@ impl SyncEngine {
                 let created_at = parse_iso_timestamp(&note.created_at);
                 let updated_at = parse_iso_timestamp(&note.updated_at);
 
+                // A queued edit or delete of this note is newer than what was
+                // fetched (and nothing would remove a resurrected comment).
                 sqlx::query(
                     r#"
                     INSERT INTO comments (
                         id, mr_id, discussion_id, author_username, body,
                         file_path, old_line, new_line, resolved, resolvable, system,
                         created_at, updated_at, cached_at, is_local
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    )
+                    SELECT ?1, ?2, ?3, ?4,
+                           COALESCE((
+                             SELECT json_extract(payload, '$.body') FROM sync_queue
+                             WHERE mr_id = ?2 AND action_type = 'editcomment'
+                               AND status IN ('pending', 'syncing')
+                               AND json_extract(payload, '$.note_id') = ?1
+                             ORDER BY id DESC LIMIT 1
+                           ), ?5),
+                           ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0
+                    WHERE NOT EXISTS (
+                      SELECT 1 FROM sync_queue
+                      WHERE mr_id = ?2 AND action_type = 'deletecomment'
+                        AND status IN ('pending', 'syncing')
+                        AND json_extract(payload, '$.note_id') = ?1
+                    )
                     ON CONFLICT(id) DO UPDATE SET
                         body = excluded.body,
                         resolved = excluded.resolved,
@@ -2869,8 +2886,8 @@ impl SyncEngine {
             return Ok(());
         }
 
-        // Sort by created_at so actions are processed in order
-        actions.sort_by_key(|a| a.created_at);
+        // Process actions in order; created_at is in whole seconds, so ids break ties
+        actions.sort_by_key(|a| (a.created_at, a.id));
 
         eprintln!(
             "[sync] Flushing {} action(s) for {:?}",
@@ -2975,7 +2992,11 @@ impl SyncEngine {
             }
             let client = clients.get(&instance_id).expect("client inserted above");
 
-            let result = sync_processor::process_action(client, &self.pool, action).await;
+            let Some(result) =
+                sync_processor::process_action(client, &self.pool, action.id).await
+            else {
+                continue; // Overtaken by a newer action or a delete
+            };
 
             // Emit action-synced event
             self.emit_event(
@@ -4614,5 +4635,51 @@ mod tests {
             .unwrap();
 
         assert_eq!(mr_state(&pool, mr_id).await, "merged");
+    }
+
+    // A sync that fetched a note before its queued edit/delete went out must
+    // not bring the old version back.
+    #[tokio::test]
+    async fn test_upsert_discussions_respects_queued_edits_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::initialize(&dir.path().join("test.db")).await.unwrap();
+        let (_, mr_id) = seed_opened_mr(&pool).await;
+        let engine = SyncEngine::new(pool.clone(), Arc::new(crate::services::sync_events::NoopEmitter));
+
+        let note = |id: i64| {
+            serde_json::json!({
+                "id": id, "body": "fetched", "author": { "id": 1, "username": "me", "name": "me" },
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                "system": false, "resolvable": true, "resolved": false, "position": null,
+            })
+        };
+        let discussions: Vec<GitLabDiscussion> =
+            serde_json::from_value(serde_json::json!([{ "id": "d", "notes": [note(1), note(2), note(3)] }]))
+                .unwrap();
+        for input in [
+            sync_queue::edit_comment_input(mr_id, 1, 1, 1, "first edit").unwrap(),
+            sync_queue::edit_comment_input(mr_id, 1, 1, 1, "edited").unwrap(),
+            sync_queue::delete_comment_input(mr_id, 1, 1, 2).unwrap(),
+        ] {
+            sync_queue::enqueue_action(&pool, input).await.unwrap();
+        }
+
+        let shown = || async {
+            sqlx::query_as::<_, (i64, String)>("SELECT id, body FROM comments ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        };
+        // Both for a note that is new here and for one that is already cached.
+        for _ in 0..2 {
+            engine.upsert_discussions(mr_id, &discussions).await.unwrap();
+            assert_eq!(shown().await, [(1, "edited".to_string()), (3, "fetched".to_string())]);
+        }
+
+        // Nothing queued anymore: GitLab's version is the truth again.
+        sqlx::query("UPDATE sync_queue SET status = 'failed'").execute(&pool).await.unwrap();
+        engine.upsert_discussions(mr_id, &discussions).await.unwrap();
+        assert_eq!(shown().await.len(), 3);
+        assert_eq!(shown().await[0].1, "fetched");
     }
 }

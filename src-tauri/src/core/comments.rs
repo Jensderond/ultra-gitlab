@@ -17,7 +17,20 @@ pub fn suggestion_offsets(start_line: i64, end_line: i64, anchor_line: i64) -> (
 /// `below` lines after the anchored line with `replacement` (no trailing newline
 /// inside the fence is added beyond the one separating content from the fence).
 pub fn build_suggestion_block(replacement: &str, above: i64, below: i64) -> String {
-    format!("```suggestion:-{above}+{below}\n{replacement}\n```\n")
+    let fence = fence_for(replacement);
+    format!("{fence}suggestion:-{above}+{below}\n{replacement}\n{fence}\n")
+}
+
+/// A fence no line of `text` can close: longer than any backtick run starting a
+/// line. Mirrors `fenceFor` in `src/native/features/review/suggest.ts`.
+fn fence_for(text: &str) -> String {
+    let longest = text
+        .lines()
+        .map(|line| line.trim_start_matches([' ', '\t']))
+        .map(|line| line.len() - line.trim_start_matches('`').len())
+        .max()
+        .unwrap_or(0);
+    "`".repeat((longest + 1).max(3))
 }
 
 /// Resolve context line numbers from a unified diff.
@@ -388,6 +401,23 @@ mod tests {
     fn block_multiline_with_offsets() {
         let b = build_suggestion_block("a\nb", 0, 1);
         assert_eq!(b, "```suggestion:-0+1\na\nb\n```\n");
+    }
+
+    #[test]
+    fn block_fence_outgrows_backticks_in_replacement() {
+        assert_eq!(
+            build_suggestion_block("```js\nx\n```", 0, 0),
+            "````suggestion:-0+0\n```js\nx\n```\n````\n"
+        );
+        assert_eq!(
+            build_suggestion_block(" \t````", 0, 0),
+            "`````suggestion:-0+0\n \t````\n`````\n"
+        );
+        // Only a run that starts a line can close the block.
+        assert_eq!(
+            build_suggestion_block("a ```` b", 0, 0),
+            "```suggestion:-0+0\na ```` b\n```\n"
+        );
     }
 
     #[test]
