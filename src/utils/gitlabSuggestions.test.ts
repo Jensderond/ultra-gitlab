@@ -66,17 +66,34 @@ describe('computeEditedRegion', () => {
     });
   });
 
-  it('returns an empty replacement for a pure deletion', () => {
+  it('returns a null replacement for a pure deletion', () => {
     expect(computeEditedRegion('a\nb\nc', 'a\nc')).toEqual({
+      startLine: 2,
+      endLine: 2,
+      replacement: null,
+    });
+  });
+
+  it('builds a bodiless block for deletion suggestions (GitLab: no body = remove lines)', () => {
+    expect(buildGitLabSuggestionBlock({ startLine: 2, endLine: 3, text: null })).toBe(
+      '```suggestion:-1+0\n```\n',
+    );
+  });
+
+  it('keeps a blanked line apart from a deleted one', () => {
+    expect(computeEditedRegion('a\nb\nc', 'a\n\nc')).toEqual({
       startLine: 2,
       endLine: 2,
       replacement: '',
     });
+    expect(buildGitLabSuggestionBlock({ startLine: 2, endLine: 2, text: '' })).toBe(
+      '```suggestion:-0+0\n\n```\n',
+    );
   });
 
-  it('builds a bodiless block for deletion suggestions (GitLab: empty = remove lines)', () => {
-    expect(buildGitLabSuggestionBlock({ startLine: 2, endLine: 3, text: '' })).toBe(
-      '```suggestion:-1+0\n```\n',
+  it('outgrows the fences in the replacement', () => {
+    expect(buildGitLabSuggestionBlock({ startLine: 1, endLine: 3, text: '```sh\nls\n```' })).toBe(
+      '````suggestion:-2+0\n```sh\nls\n```\n````\n',
     );
   });
 
@@ -98,7 +115,7 @@ describe('computeEditedRegion', () => {
     expect(computeEditedRegion('a\nb\nc\nd', 'a\nd')).toEqual({
       startLine: 2,
       endLine: 3,
-      replacement: '',
+      replacement: null,
     });
   });
 
@@ -106,7 +123,7 @@ describe('computeEditedRegion', () => {
     expect(computeEditedRegion('a\nb', '')).toEqual({
       startLine: 1,
       endLine: 2,
-      replacement: '',
+      replacement: null,
     });
   });
 

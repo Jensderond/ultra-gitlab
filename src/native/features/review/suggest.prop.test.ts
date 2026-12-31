@@ -14,9 +14,7 @@ function applySuggestion(original: string, endLine: number, block: string): stri
 
 const text = gen.array(gen.constantFrom('', 'a', 'b'), { minLength: 1, maxLength: 5 }).map((l) => l.join('\n'));
 
-// Known bug: blanking a line gives replacement '', which reads as "delete it".
-// src/utils/gitlabSuggestions.ts has the same code. Unskip with the fix.
-propTest.skip(
+propTest(
   'applying the suggestion yields the edited file',
   property(text, text, (original, edited) => {
     const region = editedRegion(original, edited);
@@ -26,14 +24,12 @@ propTest.skip(
   }),
 );
 
-// Known bug: a replacement line of ``` closes the ```suggestion fence early, so
-// the rest lands outside it. A longer fence would hold it. Unskip with the fix.
-propTest.skip(
+propTest(
   'no line of the replacement closes the fence',
-  property(gen.array(gen.constantFrom('a', '```', '```sh'), { minLength: 1, maxLength: 5 }), (lines) => {
+  property(gen.array(gen.constantFrom('a', '```', '```sh', '  ````'), { minLength: 1, maxLength: 5 }), (lines) => {
     const [open, ...rest] = suggestionBlock(lines.join('\n'), 0).split('\n');
     const fence = /^`{3,}/.exec(open)![0];
-    const closes = (l: string) => /^`+\s*$/.test(l) && l.trim().length >= fence.length;
+    const closes = (l: string) => /^ {0,3}`+\s*$/.test(l) && l.trim().length >= fence.length;
     expect(rest.findIndex(closes)).toBe(rest.length - 1);
   }),
 );

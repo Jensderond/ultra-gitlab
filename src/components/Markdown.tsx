@@ -88,8 +88,8 @@ export function normalizeDetailsBlocks(content: string): string {
     if (fenceMatch) {
       if (!inFence) {
         inFence = true;
-        fenceMarker = fenceMatch[1][0];
-      } else if (fenceMatch[1][0] === fenceMarker) {
+        fenceMarker = fenceMatch[1];
+      } else if (fenceMatch[1].startsWith(fenceMarker)) {
         inFence = false;
       }
       continue;

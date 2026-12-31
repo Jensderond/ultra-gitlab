@@ -32,7 +32,8 @@ export type Block =
   | { type: 'heading'; level: number; text: string }
   | { type: 'paragraph'; text: string }
   | { type: 'code'; lang: string; text: string }
-  | { type: 'suggestion'; text: string }
+  /** `text` is null for a suggestion without a body: it removes the lines. */
+  | { type: 'suggestion'; text: string | null }
   | { type: 'quote'; children: Block[] }
   | { type: 'list'; ordered: boolean; start: number; items: ListItem[] }
   | { type: 'table'; align: Align[]; header: string[]; rows: string[][] }
@@ -172,7 +173,7 @@ function parseLines(lines: string[]): Block[] {
         body.push(l.slice(Math.min(indent, indentOf(l))));
       }
       const text = body.join('\n');
-      if (/^suggestion(:|$)/i.test(lang)) blocks.push({ type: 'suggestion', text });
+      if (/^suggestion(:|$)/i.test(lang)) blocks.push({ type: 'suggestion', text: body.length ? text : null });
       else blocks.push({ type: 'code', lang, text });
       continue;
     }
@@ -785,7 +786,7 @@ function renderBlocks(blocks: Block[], ctx: Ctx, tight = false): ReactNode[] {
           </pre>
         );
       case 'suggestion': {
-        const lines = b.text === '' ? [] : b.text.split('\n');
+        const lines = b.text === null ? [] : b.text.split('\n');
         return (
           <div key={k} className="md-suggestion">
             <div className="md-suggestion__head">Suggested change</div>

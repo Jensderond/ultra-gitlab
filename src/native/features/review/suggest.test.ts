@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { blockLines } from './compose';
 import { editedRegion, suggestionBlock } from './suggest';
 
 describe('suggestionBlock', () => {
@@ -8,7 +9,34 @@ describe('suggestionBlock', () => {
   });
 
   it('has no body when the lines are removed', () => {
-    expect(suggestionBlock('', 2)).toBe('```suggestion:-2+0\n```');
+    expect(suggestionBlock(null, 2)).toBe('```suggestion:-2+0\n```');
+  });
+
+  it('has one blank body line for a blank line', () => {
+    expect(suggestionBlock('', 0)).toBe('```suggestion:-0+0\n\n```');
+  });
+
+  it('outgrows the fences in the replacement', () => {
+    expect(suggestionBlock('```sh\nls\n```', 0)).toBe('````suggestion:-0+0\n```sh\nls\n```\n````');
+    expect(suggestionBlock('a ```` b', 0)).toBe('```suggestion:-0+0\na ```` b\n```');
+  });
+});
+
+describe('blockLines', () => {
+  const selected = (text: string | null) => {
+    const block = suggestionBlock(text, 0);
+    const [from, to] = blockLines(block, 3);
+    return [`hi\n${block}`.slice(from, to), `hi\n${block}`.slice(to)];
+  };
+
+  it('spans the suggested lines', () => {
+    expect(selected('a\nb')).toEqual(['a\nb', '\n```']);
+    expect(selected('```')).toEqual(['```', '\n````']);
+  });
+
+  it('is a caret on the blank line, or before the closing fence without a body', () => {
+    expect(selected('')).toEqual(['', '\n```']);
+    expect(selected(null)).toEqual(['', '```']);
   });
 });
 
@@ -24,7 +52,13 @@ describe('editedRegion', () => {
 
   it('finds a block that grows or shrinks', () => {
     expect(editedRegion('a\nb\nc', 'a\nX\nY\nZ\nc')).toEqual({ startLine: 2, endLine: 2, replacement: 'X\nY\nZ' });
-    expect(editedRegion('a\nb\nc\nd', 'a\nd')).toEqual({ startLine: 2, endLine: 3, replacement: '' });
+    expect(editedRegion('a\nb\nc\nd', 'a\nd')).toEqual({ startLine: 2, endLine: 3, replacement: null });
+  });
+
+  it('tells a blanked line from a deleted one', () => {
+    expect(editedRegion('a\nb\nc', 'a\n\nc')).toEqual({ startLine: 2, endLine: 2, replacement: '' });
+    expect(editedRegion('a\nb\nc', 'a\nc')).toEqual({ startLine: 2, endLine: 2, replacement: null });
+    expect(editedRegion('a\nb', '')).toEqual({ startLine: 1, endLine: 2, replacement: null });
   });
 
   it('spans disjoint edits', () => {

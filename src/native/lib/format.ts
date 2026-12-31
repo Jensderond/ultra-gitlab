@@ -69,10 +69,12 @@ export function humanize(slug: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-export const isDraftTitle = (title: string) => /^\s*(\[?draft\]?:?|\(draft\)|wip:?)\s/i.test(title);
+/** GitLab's draft markers, possibly repeated: `Draft:`, `[Draft]`, `(Draft)`, and the older `WIP:`, `[WIP]`. */
+const DRAFT = /^\s*(?:(?:(?:draft|wip):|\[(?:draft|wip)\]|\(draft\))\s*)+/i;
 
-export const stripDraft = (title: string) =>
-  title.replace(/^\s*(\[?draft\]?:?|\(draft\)|wip:?)\s*/i, '');
+export const isDraftTitle = (title: string) => DRAFT.test(title);
+
+export const stripDraft = (title: string) => title.replace(DRAFT, '');
 
 export function plural(n: number, one: string, many = `${one}s`) {
   return `${n} ${n === 1 ? one : many}`;
