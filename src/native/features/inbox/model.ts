@@ -85,7 +85,7 @@ export const viewDef = (id: string): ViewDef => VIEWS.find((v) => v.id === id) ?
 export const isSnoozed = (mr: MergeRequest, nowMs = Date.now()) =>
   mr.snoozedUntil != null && mr.snoozedUntil * 1000 > nowMs;
 
-export const isDraft = (mr: MergeRequest) => isDraftTitle(mr.title) || /^\s*(draft|wip):/i.test(mr.title);
+export const isDraft = (mr: MergeRequest) => isDraftTitle(mr.title);
 
 export const isApproved = (mr: MergeRequest) =>
   mr.approvalStatus === 'approved' ||

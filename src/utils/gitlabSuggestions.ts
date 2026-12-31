@@ -1,7 +1,8 @@
 export interface SuggestionSelection {
   startLine: number;
   endLine: number;
-  text: string;
+  /** '' is one blank line; null means no lines at all (a deletion). */
+  text: string | null;
 }
 
 export function extractSuggestionSelectionText(
@@ -15,6 +16,12 @@ export function extractSuggestionSelectionText(
   return lines.slice(startLine - 1, endLine).join('\n');
 }
 
+/** A fence no line of `text` can close: longer than any backtick run starting a line. */
+function fenceFor(text: string): string {
+  const runs = text.match(/^[ \t]*`+/gm) ?? [];
+  return '`'.repeat(Math.max(3, ...runs.map((r) => r.trim().length + 1)));
+}
+
 export function buildGitLabSuggestionBlock(
   selection: SuggestionSelection,
   anchorLine = selection.endLine
@@ -22,11 +29,12 @@ export function buildGitLabSuggestionBlock(
   const linesAbove = Math.max(0, anchorLine - selection.startLine);
   const linesBelow = Math.max(0, selection.endLine - anchorLine);
 
-  // An empty text must produce a bodiless block: GitLab treats zero body
-  // lines as "remove these lines", but a single blank body line as
-  // "replace with one blank line".
-  const body = selection.text === '' ? '' : `${selection.text}\n`;
-  return `\`\`\`suggestion:-${linesAbove}+${linesBelow}\n${body}\`\`\`\n`;
+  // A deletion must produce a bodiless block: GitLab treats zero body lines
+  // as "remove these lines", but a single blank body line as "replace with
+  // one blank line".
+  const body = selection.text === null ? '' : `${selection.text}\n`;
+  const fence = fenceFor(body);
+  return `${fence}suggestion:-${linesAbove}+${linesBelow}\n${body}${fence}\n`;
 }
 
 export interface EditedRegion {
@@ -34,8 +42,8 @@ export interface EditedRegion {
   startLine: number;
   /** 1-based, inclusive. */
   endLine: number;
-  /** Replacement text for the region; '' means "delete these lines". */
-  replacement: string;
+  /** Replacement text for the region ('' is one blank line); null means "delete these lines". */
+  replacement: string | null;
 }
 
 /**
@@ -74,6 +82,8 @@ export function computeEditedRegion(original: string, edited: string): EditedReg
     return { startLine: 1, endLine: 1, replacement: `${replacement}\n${origLines[0]}` };
   }
 
-  return { startLine: start + 1, endLine: origEnd + 1, replacement };
+  // An emptied file still splits into one '' line; that's a deletion, not a blank line.
+  const deleted = editEnd < start || edited === '';
+  return { startLine: start + 1, endLine: origEnd + 1, replacement: deleted ? null : replacement };
 }
 

@@ -20,7 +20,8 @@ export interface LineSelection {
   startLine: number;
   endLine: number;
   isOriginal: boolean;
-  text: string;
+  /** '' is one blank line; null suggests deleting the lines. */
+  text: string | null;
 }
 
 export interface CommentOverlayRef {

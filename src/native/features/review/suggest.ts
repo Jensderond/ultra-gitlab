@@ -3,15 +3,21 @@
  * edit of the new file into one.
  */
 
+/** A fence no line of `text` can close: longer than any backtick run starting a line. */
+function fenceFor(text: string): string {
+  const runs = text.match(/^[ \t]*`+/gm) ?? [];
+  return '`'.repeat(Math.max(3, ...runs.map((r) => r.trim().length + 1)));
+}
+
 /**
  * A ```suggestion block replacing the anchored line plus `above` lines before
- * it. An empty `text` makes a bodiless block, which GitLab reads as "remove
- * these lines" (a single blank body line would mean "replace with one blank
- * line").
+ * it. A null `text` makes a bodiless block, which GitLab reads as "remove
+ * these lines"; '' is a single blank body line, "replace with one blank line".
  */
-export function suggestionBlock(text: string, above: number): string {
-  const body = text === '' ? '' : `${text}\n`;
-  return `\`\`\`suggestion:-${Math.max(0, above)}+0\n${body}\`\`\``;
+export function suggestionBlock(text: string | null, above: number): string {
+  const body = text === null ? '' : `${text}\n`;
+  const fence = fenceFor(body);
+  return `${fence}suggestion:-${Math.max(0, above)}+0\n${body}${fence}`;
 }
 
 export interface EditedRegion {
@@ -19,8 +25,8 @@ export interface EditedRegion {
   startLine: number;
   /** 1-based, inclusive. */
   endLine: number;
-  /** Replacement text for the region; '' means "delete these lines". */
-  replacement: string;
+  /** Replacement text for the region ('' is one blank line); null means "delete these lines". */
+  replacement: string | null;
 }
 
 /**
@@ -56,5 +62,7 @@ export function editedRegion(original: string, edited: string): EditedRegion | n
     return { startLine: 1, endLine: 1, replacement: `${replacement}\n${before[0]}` };
   }
 
-  return { startLine: start + 1, endLine: beforeEnd + 1, replacement };
+  // An emptied file still splits into one '' line; that's a deletion, not a blank line.
+  const deleted = afterEnd < start || edited === '';
+  return { startLine: start + 1, endLine: beforeEnd + 1, replacement: deleted ? null : replacement };
 }

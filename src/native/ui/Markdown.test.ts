@@ -39,7 +39,12 @@ describe('parseBlocks', () => {
     expect(parseBlocks('```suggestion:-0+1\nconst x = 2;\n```')).toEqual([
       { type: 'suggestion', text: 'const x = 2;' },
     ]);
-    expect(parseBlocks('```suggestion\n```')).toEqual([{ type: 'suggestion', text: '' }]);
+    expect(parseBlocks('```suggestion\n```')).toEqual([{ type: 'suggestion', text: null }]);
+    expect(parseBlocks('```suggestion:-0+0\n\n```')).toEqual([{ type: 'suggestion', text: '' }]);
+    expect(parseBlocks('````suggestion:-2+0\n```sh\nls\n```\n````\nafter')).toEqual([
+      { type: 'suggestion', text: '```sh\nls\n```' },
+      { type: 'paragraph', text: 'after' },
+    ]);
   });
 
   it('parses indented code', () => {

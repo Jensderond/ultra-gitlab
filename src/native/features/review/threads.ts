@@ -53,7 +53,7 @@ export function buildThreads(comments: Comment[] | undefined): Thread[] {
 /** A plain-text one-liner from a Markdown body, for cards and summaries. */
 export function snippet(body: string, max = 90): string {
   const text = body
-    .replace(/```[\s\S]*?```/g, ' [code] ')
+    .replace(/(`{3,})[\s\S]*?\1/g, ' [code] ')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
