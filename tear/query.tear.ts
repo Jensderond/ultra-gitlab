@@ -6,7 +6,7 @@
 import './dom';
 import { act as reactAct, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { assert, choice, host, knownBug, test, type Choice } from '@anomaly/tear/mbt';
+import { assert, choice, host, test, type Choice } from '@anomaly/tear/mbt';
 import { getData, invalidate, useQuery } from '../src/native/data/query';
 
 interface MR { id: number; version: number }
@@ -95,9 +95,8 @@ export default test<Act, null, { ui: typeof ui }>({
     const { cached, panes, pending } = w.snapshots.ui;
     MRS.forEach((id, i) => {
       const got = cached[i];
-      // `e.fetcher = () => fetcherRef.current()`: once a component moves to
-      // another key, the old entry refetches with the *new* key's fetcher.
-      if (got && got.id !== id) knownBug('key-holds-its-own-mr');
+      // Also after a component moved to another key and the old entry refetched.
+      assert(!got || got.id === id, 'key-holds-its-own-mr', `['mr', ${id}] holds MR ${got?.id}`);
     });
     if (pending) return;
     for (const id of panes)

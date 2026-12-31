@@ -194,8 +194,6 @@ export function useQuery<T>(
   options: QueryOptions = {},
 ): QueryState<T> & { refetch: () => Promise<void> } {
   const h = key ? hash(key) : null;
-  const fetcherRef = useRef(fetcher);
-  fetcherRef.current = fetcher;
 
   const subscribe = useCallback(
     (listener: () => void) => {
@@ -216,10 +214,15 @@ export function useQuery<T>(
 
   const staleTime = options.staleTime ?? 15_000;
   const enabled = options.enabled ?? true;
+  // After every render, so refetches see the latest props even when those
+  // aren't part of the key. Each entry gets the fetcher itself, not a ref to
+  // the current one: the entry outlives this component's interest in its key.
+  useEffect(() => {
+    if (key && enabled) entryFor<T>(key).fetcher = fetcher;
+  });
   useEffect(() => {
     if (!key || !enabled) return;
     const e = entryFor<T>(key);
-    e.fetcher = () => fetcherRef.current();
     e.staleTime = Math.max(e.staleTime, staleTime);
     if (e.stale || Date.now() - e.updatedAt > staleTime || e.error) void run(e);
     // eslint-disable-next-line react-hooks/exhaustive-deps
