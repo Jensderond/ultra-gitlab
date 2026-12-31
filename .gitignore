@@ -32,3 +32,6 @@ dist-ssr
 /agents/counselors/
 /.superpowers/
 e2e/native/screenshots/
+
+# Tear
+.tear-failures/
