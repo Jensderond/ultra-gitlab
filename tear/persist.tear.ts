@@ -1,34 +1,40 @@
-/** Draft review comments in localStorage, including when it is full. */
+/** Draft review comments in localStorage, including when it is full or unavailable. */
 import './dom';
-import { choice, expect, host, knownBug, test, type Choice } from '@anomaly/tear/mbt';
+import { choice, expect, host, test, type Choice } from '@anomaly/tear/mbt';
 import { readDrafts, removeDrafts } from '../src/native/features/review/state';
-import { updateJSON } from '../src/native/features/review/persist';
+import { updateJSON, writeJSON } from '../src/native/features/review/persist';
 
-type Act = { op: 'add'; body: string } | { op: 'removeFirst' } | { op: 'quota'; full: boolean };
+type Mode = 'ok' | 'full' | 'blocked'; // full: only removing works; blocked: nothing does
+type Act = { op: 'add'; body: string } | { op: 'removeFirst' } | { op: 'storage'; mode: Mode };
 type D = ReturnType<typeof readDrafts>;
-let full = false;
+let mode: Mode = 'ok';
+const KEY = 'ug.review.drafts.1';
 let nextId = 0;
-const set = Storage.prototype.setItem;
+const { setItem, removeItem } = Storage.prototype;
 Storage.prototype.setItem = function (k, v) {
-  if (full) throw new DOMException('full', 'QuotaExceededError');
-  set.call(this, k, v);
+  if (mode !== 'ok') throw new DOMException(mode, 'QuotaExceededError');
+  setItem.call(this, k, v);
+};
+Storage.prototype.removeItem = function (k) {
+  if (mode === 'blocked') throw new DOMException(mode, 'SecurityError');
+  removeItem.call(this, k);
 };
 
-const drafts = host<object, Act, { wanted: string[]; full: boolean }, string[]>({
-  open: () => ((full = false), localStorage.clear(), {}),
+const drafts = host<object, Act, { wanted: string[] }, string[]>({
+  open: () => ((mode = 'ok'), localStorage.clear(), writeJSON(KEY, undefined), {}),
   act: (_, a) => {
     const now = readDrafts(1);
     let wanted = now.map((d) => d.body);
-    if (a.op === 'quota') full = a.full;
+    if (a.op === 'storage') mode = a.mode;
     else if (a.op === 'add') {
       wanted = [...wanted, a.body];
       // What useDrafts().add does.
-      updateJSON<D>('ug.review.drafts.1', (p) => [...(p ?? []), { id: String(nextId++), body: a.body, createdAt: 0 }]);
+      updateJSON<D>(KEY, (p) => [...(p ?? []), { id: String(nextId++), body: a.body, createdAt: 0 }]);
     } else {
       wanted = wanted.slice(1);
       removeDrafts(1, [now[0].id]);
     }
-    return { wanted, full };
+    return { wanted };
   },
   observe: () => readDrafts(1).map((d) => d.body),
 });
@@ -41,15 +47,14 @@ export default test<Act, null, { drafts: typeof drafts }>({
   choices: (w): Choice<Act>[] => [
     choice<Act>({ op: 'add', body: 'a' }),
     choice<Act>({ op: 'add', body: 'b' }),
-    choice<Act>({ op: 'quota', full: true }),
-    choice<Act>({ op: 'quota', full: false }),
+    choice<Act>({ op: 'storage', mode: 'ok' }),
+    choice<Act>({ op: 'storage', mode: 'full' }),
+    choice<Act>({ op: 'storage', mode: 'blocked' }),
     ...(w.snapshots.drafts.length ? [choice<Act>({ op: 'removeFirst' })] : []),
   ],
   act: (w, a) => void w.hosts.drafts.send(a),
   reply(w, sent, r) {
-    const { wanted, full } = r as { wanted: string[]; full: boolean };
-    // "storage full or unavailable — keep going in memory" doesn't: the write is dropped.
-    if (full && String(w.snapshots.drafts) !== String(wanted)) knownBug('draft-lost-when-storage-full');
-    expect(w.snapshots.drafts, 'drafts-kept').toEqual(wanted);
+    // Also while storage refuses writes: those are kept in memory.
+    expect(w.snapshots.drafts, 'drafts-kept').toEqual((r as { wanted: string[] }).wanted);
   },
 });

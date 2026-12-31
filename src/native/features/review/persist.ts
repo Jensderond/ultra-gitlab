@@ -10,6 +10,8 @@ type Listener = () => void;
 
 const listeners = new Map<string, Set<Listener>>();
 const memo = new Map<string, { raw: string | null; value: unknown }>();
+/** Writes (`undefined` = removal) that storage refused; they win over what it still holds. */
+const unsaved = new Map<string, unknown>();
 
 function notify(key: string) {
   listeners.get(key)?.forEach((l) => l());
@@ -18,6 +20,7 @@ function notify(key: string) {
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (e) => {
     if (!e.key) return;
+    unsaved.delete(e.key);
     memo.delete(e.key);
     notify(e.key);
   });
@@ -25,6 +28,7 @@ if (typeof window !== 'undefined') {
 
 /** Read a JSON value; the same object is returned until the stored value changes. */
 export function readJSON<T>(key: string): T | undefined {
+  if (unsaved.has(key)) return unsaved.get(key) as T | undefined;
   let raw: string | null;
   try {
     raw = localStorage.getItem(key);
@@ -47,8 +51,10 @@ export function writeJSON<T>(key: string, value: T | undefined) {
   try {
     if (value === undefined) localStorage.removeItem(key);
     else localStorage.setItem(key, JSON.stringify(value));
+    unsaved.delete(key);
   } catch {
-    /* storage full or unavailable — keep going in memory */
+    // Storage full or unavailable: keep going in memory.
+    unsaved.set(key, value);
   }
   memo.delete(key);
   notify(key);

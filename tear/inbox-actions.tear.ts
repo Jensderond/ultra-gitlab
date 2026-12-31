@@ -5,7 +5,7 @@
 import './dom';
 import { act as reactAct, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { assert, choice, expect, host, knownBug, test, type Choice } from '@anomaly/tear/mbt';
+import { assert, choice, expect, host, test, type Choice } from '@anomaly/tear/mbt';
 
 type Act =
   | { op: 'snooze'; until: number }
@@ -119,8 +119,7 @@ export default test<Act, null, { inbox: typeof inbox }>({
     const s = w.snapshots.inbox;
     expect(s.cached, 'detail-matches-backend').toEqual(s.backend);
     expect(s.listed, 'list-matches-backend').toEqual(s.backend);
-    // Undoing "snooze until Y" on an MR already snoozed until X drops the snooze.
-    if (s.undone?.wanted.snoozedUntil && !s.undone.got.snoozedUntil) knownBug('undo-resnooze');
+    // Including the old expiry, when undoing a snooze of an already snoozed MR.
     if (s.undone)
       assert(
         JSON.stringify(s.undone.got) === JSON.stringify(s.undone.wanted),

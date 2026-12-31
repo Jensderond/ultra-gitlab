@@ -142,15 +142,19 @@ export async function snooze(mr: MergeRequest, until: number) {
   refreshMR(mr.id);
 }
 
+/** Remove a snooze, or (Undo of a re-snooze) put back the expiry it replaced. */
 export async function unsnooze(mr: MergeRequest, restore: number | null = null) {
   const previous = mr.snoozedUntil;
-  patchLists(mr.id, { snoozedUntil: restore });
+  // An expiry that has passed meanwhile is over (and the backend rejects it).
+  const until = restore && restore * 1000 > Date.now() ? restore : null;
+  patchLists(mr.id, { snoozedUntil: until });
   try {
-    await api.unsnooze(mr.id);
-    if (restore === null) toast(`!${mr.iid} is back in your inbox`);
+    if (until) await api.snooze(mr.id, until);
+    else await api.unsnooze(mr.id);
+    if (!until) toast(`!${mr.iid} is back in your inbox`);
   } catch (e) {
     patchLists(mr.id, { snoozedUntil: previous });
-    toast(`Couldn't unsnooze !${mr.iid}: ${errMessage(e)}`, { tone: 'error' });
+    toast(`Couldn't ${until ? 'undo the snooze of' : 'unsnooze'} !${mr.iid}: ${errMessage(e)}`, { tone: 'error' });
   }
   refreshMR(mr.id);
 }
