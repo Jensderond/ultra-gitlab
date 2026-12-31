@@ -86,12 +86,15 @@ fn now() -> i64 {
 /// Add a new action to the sync queue.
 ///
 /// # Arguments
-/// * `pool` - Database connection pool
+/// * `executor` - Connection pool, or a transaction the enqueue is part of
 /// * `input` - Action input with type, payload, and optional local reference
 ///
 /// # Returns
 /// The created SyncAction with its ID
-pub async fn enqueue_action(pool: &DbPool, input: EnqueueInput) -> Result<SyncAction, AppError> {
+pub async fn enqueue_action<'e, E>(executor: E, input: EnqueueInput) -> Result<SyncAction, AppError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let action_type_str = input.action_type.to_string();
     let created_at = now();
 
@@ -107,7 +110,7 @@ pub async fn enqueue_action(pool: &DbPool, input: EnqueueInput) -> Result<SyncAc
     .bind(&input.payload)
     .bind(input.local_reference_id)
     .bind(created_at)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
 
     Ok(SyncAction {
@@ -137,7 +140,7 @@ pub async fn get_pending_actions(pool: &DbPool) -> Result<Vec<SyncAction>, AppEr
         SELECT id, mr_id, action_type, payload, local_reference_id, status, retry_count, last_error, created_at, synced_at
         FROM sync_queue
         WHERE status = 'pending'
-        ORDER BY created_at ASC
+        ORDER BY created_at ASC, id ASC
         "#,
     )
     .fetch_all(pool)
@@ -163,7 +166,7 @@ pub async fn get_pending_actions_by_type(
         SELECT id, mr_id, action_type, payload, local_reference_id, status, retry_count, last_error, created_at, synced_at
         FROM sync_queue
         WHERE status = 'pending' AND action_type = ?
-        ORDER BY created_at ASC
+        ORDER BY created_at ASC, id ASC
         "#,
     )
     .bind(action_type.to_string())
@@ -186,7 +189,7 @@ pub async fn get_retryable_actions(pool: &DbPool) -> Result<Vec<SyncAction>, App
         SELECT id, mr_id, action_type, payload, local_reference_id, status, retry_count, last_error, created_at, synced_at
         FROM sync_queue
         WHERE status = 'failed' AND retry_count < ?
-        ORDER BY created_at ASC
+        ORDER BY created_at ASC, id ASC
         "#,
     )
     .bind(SyncAction::MAX_RETRIES)
@@ -210,7 +213,7 @@ pub async fn get_actions_for_mr(pool: &DbPool, mr_id: i64) -> Result<Vec<SyncAct
         SELECT id, mr_id, action_type, payload, local_reference_id, status, retry_count, last_error, created_at, synced_at
         FROM sync_queue
         WHERE mr_id = ?
-        ORDER BY created_at ASC
+        ORDER BY created_at ASC, id ASC
         "#,
     )
     .bind(mr_id)
@@ -220,18 +223,86 @@ pub async fn get_actions_for_mr(pool: &DbPool, mr_id: i64) -> Result<Vec<SyncAct
     Ok(actions)
 }
 
-/// Update action status to 'syncing'.
+/// Claim a pending action: move it to 'syncing' and return it as it is now.
+///
+/// The caller's copy may be stale (a command can rewrite or remove a queued
+/// action at any time), so only the returned action may be sent.
 ///
 /// # Arguments
 /// * `pool` - Database connection pool
-/// * `action_id` - Action ID to update
-pub async fn mark_syncing(pool: &DbPool, action_id: i64) -> Result<(), AppError> {
-    sqlx::query("UPDATE sync_queue SET status = 'syncing' WHERE id = ?")
+/// * `action_id` - Action ID to claim
+///
+/// # Returns
+/// The claimed action, or `None` if it is no longer pending
+pub async fn claim_action(pool: &DbPool, action_id: i64) -> Result<Option<SyncAction>, AppError> {
+    let action = sqlx::query_as::<_, SyncAction>(
+        r#"
+        UPDATE sync_queue SET status = 'syncing'
+        WHERE id = ? AND status = 'pending'
+        RETURNING id, mr_id, action_type, payload, local_reference_id, status, retry_count, last_error, created_at, synced_at
+        "#,
+    )
+    .bind(action_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(action)
+}
+
+/// Drop unsent actions that must not reach GitLab (anymore):
+/// - an older approve/unapprove, resolve/unresolve or edit of something the
+///   user has changed again since: sending it late would undo the newer one;
+/// - the creation of a comment that was deleted while it was being sent.
+///
+/// The newer action counts whatever its status, since it is what the app shows.
+///
+/// # Arguments
+/// * `pool` - Database connection pool
+///
+/// # Returns
+/// Number of dropped actions
+pub async fn drop_obsolete_actions(pool: &DbPool) -> Result<u64, AppError> {
+    let result = sqlx::query(
+        r#"
+        DELETE FROM sync_queue AS old
+        WHERE status IN ('pending', 'failed', 'discarded')
+          AND (
+            (action_type IN ('comment', 'reply') AND json_extract(payload, '$.deleted'))
+            OR EXISTS (
+              SELECT 1 FROM sync_queue AS newer
+              WHERE newer.id > old.id AND newer.mr_id = old.mr_id
+                AND (
+                  (old.action_type = 'approve' AND newer.action_type = 'approve')
+                  OR (old.action_type IN ('resolve', 'unresolve')
+                      AND newer.action_type IN ('resolve', 'unresolve')
+                      AND json_extract(newer.payload, '$.discussion_id') = json_extract(old.payload, '$.discussion_id'))
+                  OR (old.action_type = 'editcomment'
+                      AND newer.action_type IN ('editcomment', 'deletecomment')
+                      AND json_extract(newer.payload, '$.note_id') = json_extract(old.payload, '$.note_id'))
+                )
+            )
+          )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    let count = result.rows_affected();
+    if count > 0 {
+        log::info!("[sync] Dropped {} obsolete action(s)", count);
+    }
+
+    Ok(count)
+}
+
+/// Check whether an action is still in the queue.
+pub async fn action_exists(pool: &DbPool, action_id: i64) -> Result<bool, AppError> {
+    let found: Option<i64> = sqlx::query_scalar("SELECT id FROM sync_queue WHERE id = ?")
         .bind(action_id)
-        .execute(pool)
+        .fetch_optional(pool)
         .await?;
 
-    Ok(())
+    Ok(found.is_some())
 }
 
 /// Mark action as successfully synced.
@@ -249,6 +320,110 @@ pub async fn mark_synced(pool: &DbPool, action_id: i64) -> Result<(), AppError> 
         .await?;
 
     Ok(())
+}
+
+/// Mark a comment/reply creation as synced, remembering the note it became.
+///
+/// The note id lets later edits and deletes of the local comment reach GitLab
+/// (see `commands::comments`). One made while the creation was in flight is
+/// still only on this row; it is queued here.
+///
+/// # Arguments
+/// * `pool` - Database connection pool
+/// * `sent` - The action as it was sent
+/// * `note_id` - Id of the created note, if GitLab returned one
+pub async fn mark_create_synced(
+    pool: &DbPool,
+    sent: &SyncAction,
+    note_id: Option<i64>,
+) -> Result<(), AppError> {
+    // Starts with a write, so a command either runs before this (and is seen
+    // here) or after it (and finds the note id).
+    let mut tx = pool.begin().await?;
+    let payload: Option<String> = sqlx::query_scalar(
+        r#"
+        UPDATE sync_queue
+        SET status = 'synced', synced_at = ?, payload = json_set(payload, '$.note_id', ?)
+        WHERE id = ?
+        RETURNING payload
+        "#,
+    )
+    .bind(now())
+    .bind(note_id)
+    .bind(sent.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let (Some(payload), Some(note_id)) = (payload, note_id) {
+        let create: CreatePayload = serde_json::from_str(&payload)?;
+        let sent_payload: CreatePayload = serde_json::from_str(&sent.payload)?;
+        let CreatePayload { project_id, mr_iid, body, deleted } = create;
+
+        let follow_up = if deleted {
+            Some(delete_comment_input(sent.mr_id, project_id, mr_iid, note_id)?)
+        } else if body != sent_payload.body {
+            Some(edit_comment_input(sent.mr_id, project_id, mr_iid, note_id, &body)?)
+        } else {
+            None
+        };
+        if let Some(input) = follow_up {
+            enqueue_action(&mut *tx, input).await?;
+        }
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// What a comment and a reply creation have in common.
+#[derive(Debug, Deserialize)]
+struct CreatePayload {
+    project_id: i64,
+    mr_iid: i64,
+    body: String,
+    /// The comment was deleted while this was being sent.
+    #[serde(default)]
+    deleted: bool,
+}
+
+/// Build the action that changes the body of a note on GitLab.
+pub fn edit_comment_input(
+    mr_id: i64,
+    project_id: i64,
+    mr_iid: i64,
+    note_id: i64,
+    body: &str,
+) -> Result<EnqueueInput, AppError> {
+    Ok(EnqueueInput {
+        mr_id,
+        action_type: ActionType::EditComment,
+        payload: serde_json::to_string(&EditCommentPayload {
+            project_id,
+            mr_iid,
+            note_id,
+            body: body.to_string(),
+        })?,
+        local_reference_id: None,
+    })
+}
+
+/// Build the action that deletes a note on GitLab.
+pub fn delete_comment_input(
+    mr_id: i64,
+    project_id: i64,
+    mr_iid: i64,
+    note_id: i64,
+) -> Result<EnqueueInput, AppError> {
+    Ok(EnqueueInput {
+        mr_id,
+        action_type: ActionType::DeleteComment,
+        payload: serde_json::to_string(&DeleteCommentPayload {
+            project_id,
+            mr_iid,
+            note_id,
+        })?,
+        local_reference_id: None,
+    })
 }
 
 /// Mark action as failed with error message.
@@ -542,7 +717,7 @@ mod tests {
         .await
         .unwrap();
 
-        mark_syncing(&pool, action.id).await.unwrap();
+        claim_action(&pool, action.id).await.unwrap();
         mark_synced(&pool, action.id).await.unwrap();
 
         let pending = get_pending_actions(&pool).await.unwrap();
@@ -882,7 +1057,7 @@ mod tests {
         .unwrap();
 
         // Set one to syncing, one to failed
-        mark_syncing(&pool, syncing_action.id).await.unwrap();
+        claim_action(&pool, syncing_action.id).await.unwrap();
         for _ in 0..SyncAction::MAX_RETRIES {
             mark_failed(&pool, failed_action.id, "Error").await.unwrap();
         }
@@ -980,5 +1155,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cleanup_synced(&pool).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_drop_obsolete_actions() {
+        const THREAD: &str = r#"{"discussion_id":"a"}"#;
+        const NOTE: &str = r#"{"note_id":7,"body":"x"}"#;
+        // (older, newer, is the older one dropped)
+        let cases = [
+            ((ActionType::Approve, "{}"), (ActionType::Approve, r#"{"action":"unapprove"}"#), true),
+            ((ActionType::Resolve, THREAD), (ActionType::Unresolve, THREAD), true),
+            ((ActionType::Resolve, THREAD), (ActionType::Unresolve, r#"{"discussion_id":"b"}"#), false),
+            ((ActionType::EditComment, NOTE), (ActionType::EditComment, NOTE), true),
+            ((ActionType::EditComment, NOTE), (ActionType::DeleteComment, r#"{"note_id":7}"#), true),
+            ((ActionType::EditComment, NOTE), (ActionType::DeleteComment, r#"{"note_id":8}"#), false),
+            ((ActionType::DeleteComment, r#"{"note_id":7}"#), (ActionType::EditComment, NOTE), false),
+            ((ActionType::Comment, NOTE), (ActionType::Comment, NOTE), false),
+            ((ActionType::Reply, THREAD), (ActionType::Reply, THREAD), false),
+        ];
+        for (older, newer, dropped) in cases {
+            // Whatever became of the newer one
+            for newer_status in ["pending", "syncing", "synced", "failed"] {
+                let pool = setup_test_db().await;
+                let mut ids = Vec::new();
+                for (action_type, payload) in [older, newer] {
+                    let input = EnqueueInput {
+                        mr_id: 1,
+                        action_type,
+                        payload: payload.to_string(),
+                        local_reference_id: None,
+                    };
+                    ids.push(enqueue_action(&pool, input).await.unwrap().id);
+                }
+                sqlx::query("UPDATE sync_queue SET status = ? WHERE id = ?")
+                    .bind(newer_status)
+                    .bind(ids[1])
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+
+                drop_obsolete_actions(&pool).await.unwrap();
+                let case = format!("{older:?} {newer:?} {newer_status}");
+                assert_eq!(action_exists(&pool, ids[0]).await.unwrap(), !dropped, "{case}");
+                assert!(action_exists(&pool, ids[1]).await.unwrap(), "{case}");
+            }
+        }
     }
 }

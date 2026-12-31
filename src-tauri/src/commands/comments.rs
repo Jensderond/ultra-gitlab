@@ -9,7 +9,7 @@ use crate::models::sync_action::ActionType;
 use crate::models::Comment;
 use crate::services::sync_engine::SyncHandle;
 use crate::services::sync_queue::{
-    self, DeleteCommentPayload, EditCommentPayload, EnqueueInput, ReplyPayload, ResolvePayload,
+    self, delete_comment_input, edit_comment_input, EnqueueInput, ReplyPayload, ResolvePayload,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -139,7 +139,7 @@ pub async fn get_comments(
 /// Get sync status for a local comment from the sync queue.
 async fn get_comment_sync_status(pool: &DbPool, comment_id: i64) -> Result<String, AppError> {
     let row = sqlx::query(
-        "SELECT status FROM sync_queue WHERE local_reference_id = ? ORDER BY created_at DESC LIMIT 1",
+        "SELECT status FROM sync_queue WHERE local_reference_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(comment_id)
     .fetch_optional(pool)
@@ -662,6 +662,148 @@ pub async fn get_file_comments(
     to_comment_responses(pool.inner(), comments).await
 }
 
+/// The queued creation of a local comment, as an edit or delete finds it.
+#[derive(Debug, sqlx::FromRow)]
+struct LocalCreate {
+    id: i64,
+    status: String,
+    note_id: Option<i64>,
+}
+
+impl LocalCreate {
+    /// The GitLab note this became, `None` when it hasn't been posted (yet).
+    fn posted_note(&self) -> Result<Option<i64>, AppError> {
+        if self.status != "synced" {
+            return Ok(None);
+        }
+        // Creations posted by an older app version didn't record the note.
+        self.note_id.map(Some).ok_or_else(|| {
+            AppError::sync("This comment was just posted, try again after the next sync")
+        })
+    }
+}
+
+/// Update a comment's body locally and get the new body to GitLab.
+///
+/// The transactions here and in `delete_and_queue` start with a write: from
+/// then on the sync engine can't change a queue row until the commit.
+async fn edit_and_queue(
+    pool: &DbPool,
+    mr_id: i64,
+    comment_id: i64,
+    body: &str,
+) -> Result<(), AppError> {
+    let mr_info = get_mr_info(pool, mr_id).await?;
+    let mut tx = pool.begin().await?;
+
+    let note_id = if comment_id < 0 {
+        // Not on GitLab yet: create it with the new body (again, if it failed
+        // to send). When it is in flight, mark_create_synced queues the edit.
+        let create: Option<LocalCreate> = sqlx::query_as(
+            r#"
+            UPDATE sync_queue
+            SET payload = json_set(payload, '$.body', ?),
+                retry_count = CASE WHEN status IN ('failed', 'discarded') THEN 0 ELSE retry_count END,
+                last_error = CASE WHEN status IN ('failed', 'discarded') THEN NULL ELSE last_error END,
+                status = CASE WHEN status IN ('failed', 'discarded') THEN 'pending' ELSE status END
+            WHERE mr_id = ? AND local_reference_id = ? AND action_type IN ('comment', 'reply')
+            RETURNING id, status, json_extract(payload, '$.note_id') AS note_id
+            "#,
+        )
+        .bind(body)
+        .bind(mr_id)
+        .bind(comment_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        create
+            .ok_or_else(|| AppError::not_found_with_id("Comment", comment_id.to_string()))?
+            .posted_note()?
+    } else {
+        Some(comment_id)
+    };
+
+    // The GitLab copy of a local comment may already have been fetched.
+    sqlx::query("UPDATE comments SET body = ?, updated_at = ? WHERE id IN (?, ?) AND mr_id = ?")
+        .bind(body)
+        .bind(now())
+        .bind(comment_id)
+        .bind(note_id)
+        .bind(mr_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if let Some(note_id) = note_id {
+        let input = edit_comment_input(mr_id, mr_info.project_id, mr_info.iid, note_id, body)?;
+        sync_queue::enqueue_action(&mut *tx, input).await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Delete a comment locally and get it off GitLab, or keep it from getting there.
+async fn delete_and_queue(pool: &DbPool, mr_id: i64, comment_id: i64) -> Result<(), AppError> {
+    let mr_info = get_mr_info(pool, mr_id).await?;
+    let mut tx = pool.begin().await?;
+
+    let deleted = sqlx::query("DELETE FROM comments WHERE id = ? AND mr_id = ?")
+        .bind(comment_id)
+        .bind(mr_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    let note_id = if comment_id < 0 {
+        // The flag is for a creation in flight: mark_create_synced follows up
+        // on it, and drop_obsolete_actions drops it if it didn't get through.
+        let create: Option<LocalCreate> = sqlx::query_as(
+            r#"
+            UPDATE sync_queue
+            SET payload = json_set(payload, '$.deleted', json('true'))
+            WHERE mr_id = ? AND local_reference_id = ? AND action_type IN ('comment', 'reply')
+            RETURNING id, status, json_extract(payload, '$.note_id') AS note_id
+            "#,
+        )
+        .bind(mr_id)
+        .bind(comment_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        match create {
+            Some(create) => {
+                if create.status != "syncing" && create.status != "synced" {
+                    sqlx::query("DELETE FROM sync_queue WHERE id = ?")
+                        .bind(create.id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                create.posted_note()?
+            }
+            None if deleted > 0 => None,
+            // Already replaced by its GitLab copy, which the caller should delete.
+            None => return Err(AppError::not_found_with_id("Comment", comment_id.to_string())),
+        }
+    } else {
+        Some(comment_id)
+    };
+
+    if let Some(note_id) = note_id {
+        // The GitLab copy of a local comment may already have been fetched.
+        sqlx::query("DELETE FROM comments WHERE id = ? AND mr_id = ?")
+            .bind(note_id)
+            .bind(mr_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let input = delete_comment_input(mr_id, mr_info.project_id, mr_info.iid, note_id)?;
+        sync_queue::enqueue_action(&mut *tx, input).await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Input for delete_comment command.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -674,8 +816,8 @@ pub struct DeleteCommentInput {
 
 /// Delete a comment from a merge request.
 ///
-/// For local-only comments (negative ID): deletes from DB directly and removes any pending sync action.
-/// For synced comments (positive ID): deletes from local DB optimistically and enqueues a DeleteComment action.
+/// The comment is deleted from the local DB optimistically. If it is on GitLab, a DeleteComment
+/// action is enqueued; a local comment (negative ID) that wasn't posted yet never will be.
 ///
 /// # Arguments
 /// * `input` - Delete details (mr_id, comment_id)
@@ -685,52 +827,12 @@ pub async fn delete_comment(
     sync_handle: State<'_, SyncHandle>,
     input: DeleteCommentInput,
 ) -> Result<(), AppError> {
-    if input.comment_id < 0 {
-        // Local-only comment: delete from DB and remove pending sync action
-        sqlx::query("DELETE FROM comments WHERE id = ? AND mr_id = ?")
-            .bind(input.comment_id)
-            .bind(input.mr_id)
-            .execute(pool.inner())
-            .await?;
+    delete_and_queue(pool.inner(), input.mr_id, input.comment_id).await?;
 
-        // Remove any pending sync queue entry referencing this local comment
-        sqlx::query("DELETE FROM sync_queue WHERE local_reference_id = ? AND status = 'pending'")
-            .bind(input.comment_id)
-            .execute(pool.inner())
-            .await?;
-    } else {
-        // Synced comment: look up MR info for the API call
-        let mr_info = get_mr_info(pool.inner(), input.mr_id).await?;
-
-        // Delete from local DB optimistically
-        sqlx::query("DELETE FROM comments WHERE id = ? AND mr_id = ?")
-            .bind(input.comment_id)
-            .bind(input.mr_id)
-            .execute(pool.inner())
-            .await?;
-
-        // Enqueue DeleteComment action for GitLab API
-        let payload = serde_json::to_string(&DeleteCommentPayload {
-            project_id: mr_info.project_id,
-            mr_iid: mr_info.iid,
-            note_id: input.comment_id,
-        })?;
-
-        sync_queue::enqueue_action(
-            pool.inner(),
-            EnqueueInput {
-                mr_id: input.mr_id,
-                action_type: ActionType::DeleteComment,
-                payload,
-                local_reference_id: None,
-            },
-        )
-        .await?;
-
-        // Fire-and-forget: flush comment actions immediately
-        if let Err(e) = sync_handle.flush_comments().await {
-            eprintln!("[comment] Failed to send flush signal: {}", e);
-        }
+    // Fire-and-forget: flush comment actions immediately. Also for a comment
+    // that is being posted right now: the flush runs once that is done.
+    if let Err(e) = sync_handle.flush_comments().await {
+        eprintln!("[comment] Failed to send flush signal: {}", e);
     }
 
     Ok(())
@@ -750,8 +852,8 @@ pub struct EditCommentInput {
 
 /// Edit the body of a comment on a merge request.
 ///
-/// For local-only comments (negative ID): updates the DB and the body of the pending sync action.
-/// For synced comments (positive ID): updates the local DB optimistically and enqueues an EditComment action.
+/// The local DB is updated optimistically. If the comment is on GitLab, an EditComment action is
+/// enqueued; a local comment (negative ID) that wasn't posted yet is posted with the new body.
 ///
 /// # Arguments
 /// * `input` - Edit details (mr_id, comment_id, body)
@@ -766,48 +868,9 @@ pub async fn edit_comment(
         return Err(AppError::invalid_input("Comment body cannot be empty"));
     }
 
-    sqlx::query("UPDATE comments SET body = ?, updated_at = ? WHERE id = ? AND mr_id = ?")
-        .bind(body)
-        .bind(now())
-        .bind(input.comment_id)
-        .bind(input.mr_id)
-        .execute(pool.inner())
-        .await?;
+    edit_and_queue(pool.inner(), input.mr_id, input.comment_id, body).await?;
 
-    if input.comment_id < 0 {
-        // Local-only comment: the create action hasn't been sent yet, so send the new body instead
-        sqlx::query(
-            "UPDATE sync_queue SET payload = json_set(payload, '$.body', ?) \
-             WHERE local_reference_id = ? AND status = 'pending'",
-        )
-        .bind(body)
-        .bind(input.comment_id)
-        .execute(pool.inner())
-        .await?;
-        return Ok(());
-    }
-
-    let mr_info = get_mr_info(pool.inner(), input.mr_id).await?;
-
-    let payload = serde_json::to_string(&EditCommentPayload {
-        project_id: mr_info.project_id,
-        mr_iid: mr_info.iid,
-        note_id: input.comment_id,
-        body: body.to_string(),
-    })?;
-
-    sync_queue::enqueue_action(
-        pool.inner(),
-        EnqueueInput {
-            mr_id: input.mr_id,
-            action_type: ActionType::EditComment,
-            payload,
-            local_reference_id: None,
-        },
-    )
-    .await?;
-
-    // Fire-and-forget: flush comment actions immediately
+    // Fire-and-forget: flush comment actions immediately (see delete_comment)
     if let Err(e) = sync_handle.flush_comments().await {
         eprintln!("[comment] Failed to send flush signal: {}", e);
     }
@@ -818,6 +881,8 @@ pub async fn edit_comment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::sync_processor::process_action;
+    use crate::services::sync_processor::test_gitlab::{db_with_mr, note_json, TestGitLab};
     use std::collections::HashSet;
 
     #[test]
@@ -862,5 +927,157 @@ mod tests {
             }
         }
         assert_eq!(all_ids.len(), 20);
+    }
+
+    const LOCAL: i64 = -42;
+    const NOTE: i64 = 500;
+
+    /// A just added local comment "old"; returns its queued creation.
+    async fn add_local(pool: &DbPool) -> i64 {
+        sqlx::query(
+            "INSERT INTO comments (id, mr_id, author_username, body, created_at, updated_at, is_local)
+             VALUES (?, 1, 'me', 'old', 0, 0, 1)",
+        )
+        .bind(LOCAL)
+        .execute(pool)
+        .await
+        .unwrap();
+        let input = EnqueueInput {
+            mr_id: 1,
+            action_type: ActionType::Comment,
+            payload: r#"{"project_id":1,"mr_iid":1,"body":"old"}"#.to_string(),
+            local_reference_id: Some(LOCAL),
+        };
+        sync_queue::enqueue_action(pool, input).await.unwrap().id
+    }
+
+    async fn set_status(pool: &DbPool, status: &str) {
+        sqlx::query("UPDATE sync_queue SET status = ?, retry_count = 5")
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// `(type, note id, body)` of what is still to be sent.
+    async fn to_send(pool: &DbPool) -> Vec<(String, Option<i64>, Option<String>)> {
+        sqlx::query_as(
+            "SELECT action_type, json_extract(payload, '$.note_id'), json_extract(payload, '$.body')
+             FROM sync_queue WHERE status = 'pending' ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn shown(pool: &DbPool) -> Vec<(i64, String)> {
+        sqlx::query_as("SELECT id, body FROM comments ORDER BY id").fetch_all(pool).await.unwrap()
+    }
+
+    fn create_of(body: &str) -> (String, Option<i64>, Option<String>) {
+        ("comment".into(), None, Some(body.into()))
+    }
+    fn edit_of(body: &str) -> (String, Option<i64>, Option<String>) {
+        ("editcomment".into(), Some(NOTE), Some(body.into()))
+    }
+    fn delete_of() -> (String, Option<i64>, Option<String>) {
+        ("deletecomment".into(), Some(NOTE), None)
+    }
+
+    #[tokio::test]
+    async fn test_edit_and_delete_of_unposted_comment_change_the_creation() {
+        for status in ["pending", "failed", "discarded"] {
+            let (_dir, pool) = db_with_mr().await;
+            add_local(&pool).await;
+            set_status(&pool, status).await;
+
+            edit_and_queue(&pool, 1, LOCAL, "new").await.unwrap();
+            assert_eq!(to_send(&pool).await, [create_of("new")], "{status}");
+            assert_eq!(shown(&pool).await, [(LOCAL, "new".to_string())]);
+
+            set_status(&pool, status).await;
+            delete_and_queue(&pool, 1, LOCAL).await.unwrap();
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM sync_queue").fetch_one(&pool).await.unwrap();
+            assert_eq!(rows, 0, "{status}");
+            assert_eq!(shown(&pool).await, []);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_edit_and_delete_of_posted_comment_reach_its_note() {
+        let (_dir, pool) = db_with_mr().await;
+        let create = add_local(&pool).await;
+        let sent = sync_queue::claim_action(&pool, create).await.unwrap().unwrap();
+        sync_queue::mark_create_synced(&pool, &sent, Some(NOTE)).await.unwrap();
+        assert_eq!(to_send(&pool).await, []);
+
+        edit_and_queue(&pool, 1, LOCAL, "new").await.unwrap();
+        assert_eq!(to_send(&pool).await, [edit_of("new")]);
+
+        delete_and_queue(&pool, 1, LOCAL).await.unwrap();
+        assert_eq!(to_send(&pool).await, [edit_of("new"), delete_of()]);
+        sync_queue::drop_obsolete_actions(&pool).await.unwrap();
+        assert_eq!(to_send(&pool).await, [delete_of()]);
+    }
+
+    /// Post the local comment and run `command` while GitLab is working on it.
+    async fn post_during<F: std::future::Future>(pool: &DbPool, status: u16, command: F) {
+        let create = add_local(pool).await;
+        let (gitlab, client) = TestGitLab::start().await;
+        tokio::join!(process_action(&client, pool, create), async {
+            let (request, stream) = gitlab.receive().await;
+            assert!(request.contains("old"));
+            command.await;
+            TestGitLab::reply(stream, status, &note_json(NOTE)).await;
+        });
+    }
+
+    #[tokio::test]
+    async fn test_edit_while_posting() {
+        let (_dir, pool) = db_with_mr().await;
+        post_during(&pool, 201, async {
+            edit_and_queue(&pool, 1, LOCAL, "new").await.unwrap();
+        })
+        .await;
+        assert_eq!(to_send(&pool).await, [edit_of("new")]);
+
+        // It didn't get through: post the new body next time.
+        let (_dir, pool) = db_with_mr().await;
+        post_during(&pool, 500, async {
+            edit_and_queue(&pool, 1, LOCAL, "new").await.unwrap();
+        })
+        .await;
+        assert_eq!(to_send(&pool).await, [create_of("new")]);
+    }
+
+    #[tokio::test]
+    async fn test_delete_while_posting() {
+        let (_dir, pool) = db_with_mr().await;
+        post_during(&pool, 201, async {
+            edit_and_queue(&pool, 1, LOCAL, "new").await.unwrap();
+            delete_and_queue(&pool, 1, LOCAL).await.unwrap();
+        })
+        .await;
+        assert_eq!(to_send(&pool).await, [delete_of()]);
+
+        // It didn't get through: nothing left to do.
+        let (_dir, pool) = db_with_mr().await;
+        post_during(&pool, 500, async {
+            delete_and_queue(&pool, 1, LOCAL).await.unwrap();
+        })
+        .await;
+        assert_eq!(to_send(&pool).await, []);
+    }
+
+    #[tokio::test]
+    async fn test_posted_comment_without_known_note_is_left_alone() {
+        let (_dir, pool) = db_with_mr().await;
+        add_local(&pool).await;
+        set_status(&pool, "synced").await;
+
+        assert!(edit_and_queue(&pool, 1, LOCAL, "new").await.is_err());
+        assert!(delete_and_queue(&pool, 1, LOCAL).await.is_err());
+        assert_eq!(shown(&pool).await, [(LOCAL, "old".to_string())]);
+        assert_eq!(to_send(&pool).await, []);
     }
 }

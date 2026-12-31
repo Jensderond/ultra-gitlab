@@ -315,6 +315,9 @@ pub struct MergeRequestApprovals {
     pub approvals_required: i64,
     pub approvals_left: i64,
     pub approved_by: Vec<ApprovedBy>,
+    /// Whether the token's user approved (REST only).
+    #[serde(default)]
+    pub user_has_approved: Option<bool>,
 }
 
 /// User who approved an MR.
@@ -2038,6 +2041,7 @@ fn parse_mr_state_node(node: &serde_json::Value) -> Option<(i64, BatchedMrState)
                 approvals_required,
                 approvals_left,
                 approved_by,
+                user_has_approved: None,
             },
             head_pipeline_status,
         },
